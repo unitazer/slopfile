@@ -1,3 +1,4 @@
+use crate::control;
 use crate::prompt;
 use crate::questions::{self, Question};
 use crate::session::{self, PendingQuestion, Session, ToolOutcome, Turn};
@@ -10,7 +11,18 @@ use tracing::{info, warn};
 pub const SUBAGENT_SUFFIX: &str = ".sub-";
 
 pub const DEFAULT_TOOLS: &[&str] = &[
-  "read", "write", "edit", "bash", "grep", "find", "ls", "question", "subagent",
+  "read",
+  "write",
+  "edit",
+  "bash",
+  "job",
+  "grep",
+  "find",
+  "ls",
+  "question",
+  "subagent",
+  "session",
+  "llm_status",
 ];
 
 pub fn subagent_depth(stem: &str) -> u32 {
@@ -120,6 +132,17 @@ pub async fn execute_tool_calls(
   cfg: &AppConfig,
   path: &Path,
 ) -> Result<Vec<ToolOutcome>, String> {
+  let jobs = crate::tools::job_registry_for_session(path);
+  execute_tool_calls_with_jobs(calls, session, cfg, path, &jobs).await
+}
+
+pub async fn execute_tool_calls_with_jobs(
+  calls: &[ToolCall],
+  session: &Session,
+  cfg: &AppConfig,
+  path: &Path,
+  jobs: &crate::tools::JobRegistry,
+) -> Result<Vec<ToolOutcome>, String> {
   let mut outcomes = Vec::new();
   for call in calls {
     let started = std::time::Instant::now();
@@ -131,14 +154,19 @@ pub async fn execute_tool_calls(
       ToolResult::err(format!("{}: tool is disabled in this session", call.name))
     } else if call.name == "subagent" {
       handle_subagent_call(path, call, cfg)
+    } else if call.name == "session" {
+      handle_session_call(path, call, cfg)
+    } else if call.name == "llm_status" {
+      handle_llm_status_call(path, call, cfg)
     } else {
-      tools::run(
+      tools::run_with_jobs(
         &call.name,
         &call.arguments,
         PathBuf::from(&cfg.workdir),
         timeout,
         &[PathBuf::from(&cfg.skills_dir)],
         Some(path),
+        jobs,
       )
       .await
     };
@@ -178,6 +206,236 @@ fn handle_subagent_call(parent: &Path, call: &ToolCall, cfg: &AppConfig) -> Tool
     )),
     Err(e) => ToolResult::err(e),
   }
+}
+
+fn handle_session_call(_parent: &Path, call: &ToolCall, cfg: &AppConfig) -> ToolResult {
+  let args: serde_json::Value = match serde_json::from_str(&call.arguments) {
+    Ok(v) => v,
+    Err(e) => return ToolResult::err(format!("session: bad arguments json: {e}")),
+  };
+  let action = args
+    .get("action")
+    .and_then(serde_json::Value::as_str)
+    .unwrap_or("")
+    .trim()
+    .to_ascii_lowercase();
+  let session = args
+    .get("session")
+    .or_else(|| args.get("name"))
+    .and_then(serde_json::Value::as_str)
+    .unwrap_or("")
+    .trim()
+    .to_string();
+
+  match action.as_str() {
+    "list" => match control::list_sessions(cfg) {
+      Ok(sessions) => {
+        if sessions.is_empty() {
+          return ToolResult::ok("(no sessions)".to_string());
+        }
+        let mut out = String::new();
+        for (i, st) in sessions.iter().enumerate() {
+          if i > 0 {
+            out.push('\n');
+          }
+          out.push_str(&st.to_string());
+        }
+        ToolResult::ok(out)
+      }
+      Err(e) => ToolResult::err(format!("session list: {e}")),
+    },
+    "create" => {
+      if session.is_empty() {
+        return ToolResult::err("session create: missing string argument \"session\"");
+      }
+      match control::create_session_by_name(cfg, &session) {
+        Ok(path) => {
+          let name = control::normalize(&session)
+            .unwrap_or_else(|_| session.trim().trim_end_matches(".md").to_string());
+          let status = control::snapshot(&name).status(&name);
+          ToolResult::ok(format!("created {}\n{}", path.display(), status))
+        }
+        Err(e) => ToolResult::err(format!("session create: {e}")),
+      }
+    }
+    "status" => {
+      if session.is_empty() {
+        return ToolResult::err("session status: missing string argument \"session\"");
+      }
+      let name = match control::normalize(&session) {
+        Ok(n) => n,
+        Err(e) => return ToolResult::err(format!("session status: {e}")),
+      };
+      let path = match control::resolve_path(cfg, &session) {
+        Ok(p) => p,
+        Err(e) => return ToolResult::err(format!("session status: {e}")),
+      };
+      if !path.exists() {
+        return ToolResult::err(format!("session status: no such task `{session}`"));
+      }
+      let mut st = control::snapshot(&name);
+      let parsed = crate::transcript::load(&path).ok();
+      if let Some(ref parsed) = parsed {
+        if st.model.is_empty() {
+          st.model = parsed
+            .model()
+            .map(str::to_owned)
+            .unwrap_or_else(|| cfg.default_session_model.clone());
+        }
+        if st.endpoint.is_empty() {
+          if let Ok(client) =
+            crate::api::LlamaClient::new(cfg).for_provider(cfg, parsed.provider(), parsed.headers())
+          {
+            st.endpoint = client.endpoint().base.clone();
+          }
+        }
+      }
+      let budget = parsed
+        .as_ref()
+        .map(|p| crate::tokens::context_budget(&p.config, cfg))
+        .unwrap_or(cfg.max_context_tokens);
+      ToolResult::ok(format!(
+        "{}\npath={} max_context_tokens={}",
+        st.status(&name),
+        path.display(),
+        budget
+      ))
+    }
+    "kill" => {
+      if session.is_empty() {
+        return ToolResult::err("session kill: missing string argument \"session\"");
+      }
+      let name = match control::normalize(&session) {
+        Ok(n) => n,
+        Err(e) => return ToolResult::err(format!("session kill: {e}")),
+      };
+      let path = match control::resolve_path(cfg, &session) {
+        Ok(p) => p,
+        Err(e) => return ToolResult::err(format!("session kill: {e}")),
+      };
+      if !path.exists() {
+        return ToolResult::err(format!("session kill: no such task `{session}`"));
+      }
+      let status = control::update(&name, |s| {
+        s.kill();
+        s.status(&name)
+      });
+      ToolResult::ok(format!("killed {}\n{}", path.display(), status))
+    }
+    "resume" | "send" => {
+      if session.is_empty() {
+        return ToolResult::err(format!(
+          "session {action}: missing string argument \"session\""
+        ));
+      }
+      let name = match control::normalize(&session) {
+        Ok(n) => n,
+        Err(e) => return ToolResult::err(format!("session {action}: {e}")),
+      };
+      let path = match control::resolve_path(cfg, &session) {
+        Ok(p) => p,
+        Err(e) => return ToolResult::err(format!("session {action}: {e}")),
+      };
+      if !path.exists() {
+        return ToolResult::err(format!("session {action}: no such task `{session}`"));
+      }
+      let status = control::update(&name, |s| {
+        s.resume();
+        s.status(&name)
+      });
+      ToolResult::ok(format!("resumed {}\n{}", path.display(), status))
+    }
+    _ => ToolResult::err(format!(
+      "session: unknown action `{action}` (expected list|status|create|kill|resume|send)"
+    )),
+  }
+}
+
+fn handle_llm_status_call(parent: &Path, call: &ToolCall, cfg: &AppConfig) -> ToolResult {
+  let args: serde_json::Value = match serde_json::from_str(&call.arguments) {
+    Ok(v) => v,
+    Err(e) => return ToolResult::err(format!("llm_status: bad arguments json: {e}")),
+  };
+  let requested = args
+    .get("session")
+    .and_then(serde_json::Value::as_str)
+    .unwrap_or("")
+    .trim();
+  if requested.is_empty() {
+    return match llm_status_for_path(parent, cfg) {
+      Ok(st) => ToolResult::ok(st),
+      Err(e) => ToolResult::err(format!("llm_status: {e}")),
+    };
+  }
+  let session = requested.trim_end_matches(".md").to_string();
+  match control::llm_status(cfg, &session) {
+    Ok(st) => ToolResult::ok(st.to_string()),
+    Err(e) => ToolResult::err(format!("llm_status: {e}")),
+  }
+}
+
+fn llm_status_for_path(path: &Path, cfg: &AppConfig) -> Result<String, String> {
+  let name = control::session_name(path, &cfg.transcripts_dir);
+  // Use control::llm_status when possible (includes in-memory sample); fall back for subagents.
+  if !name.split('/').any(|seg| seg.contains(SUBAGENT_SUFFIX)) {
+    if let Ok(st) = control::llm_status(cfg, &name) {
+      return Ok(st.to_string());
+    }
+  }
+  let parsed = transcript::load(path)?;
+  let client =
+    crate::api::LlamaClient::new(cfg).for_provider(cfg, parsed.provider(), parsed.headers())?;
+  let endpoint = client.endpoint().clone();
+  let model = parsed
+    .model()
+    .map(str::to_owned)
+    .unwrap_or_else(|| cfg.default_session_model.clone());
+  let model_source = if parsed.model().is_some() {
+    "session config"
+  } else {
+    "app config default"
+  };
+  let (provider, provider_source) = match parsed.provider() {
+    Some(p) => (p.to_string(), "session config"),
+    None => match cfg.provider.as_deref() {
+      Some(p) => (p.to_string(), "app config default"),
+      None => (
+        "(default endpoint)".to_string(),
+        "app config api_base/default",
+      ),
+    },
+  };
+  let (max_context_tokens, max_context_tokens_source) = match parsed.config.max_context_tokens {
+    Some(n) => (n, "session config override"),
+    None => (cfg.max_context_tokens, "app config"),
+  };
+  let budget = crate::tokens::context_budget(&parsed.config, cfg);
+  let allowance = crate::tokens::output_allowance(budget);
+  let prompt_budget = crate::tokens::prompt_budget(budget);
+  let snap = control::snapshot(&name);
+  let (token_measurement, sample_line) = match snap
+    .last_prompt
+    .as_ref()
+    .filter(|s| s.endpoint == endpoint.base && s.model == model)
+  {
+    Some(s) => (
+      "measured prompt ratio from provider usage (chars/token); used for estimates".to_string(),
+      format!(
+        "{} chars / {} tokens (~{:.2} chars/token)",
+        s.chars,
+        s.tokens,
+        s.chars_per_token().unwrap_or(0.0)
+      ),
+    ),
+    None => (
+      "no measured prompt ratio for this endpoint+model yet; token count unknown until a successful request reports usage".to_string(),
+      "none".to_string(),
+    ),
+  };
+  Ok(format!(
+    "llm status: {name}\n  provider:          {provider} ({provider_source})\n  endpoint:          {}\n  model:             {model} ({model_source})\n  max context:       {max_context_tokens} tokens ({max_context_tokens_source}, effective/configured budget; provider may not expose true model window)\n  prompt budget:     {prompt_budget} tokens\n  output allowance:  {allowance} tokens\n  token measurement: {token_measurement}\n  last prompt sample: {sample_line}\n  note: configured/effective context window budget (not a provider-reported model maximum)",
+    endpoint.base
+  ))
 }
 
 pub fn render_question(session: &mut Session, call: &ToolCall) -> Result<(), String> {

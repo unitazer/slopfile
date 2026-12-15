@@ -1,65 +1,39 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$REPO"
+REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+export SLOPFILE_ADDR="${SLOPFILE_ADDR:-127.0.0.1:8787}"
+export SLOPFILE_TRANSCRIPTS="${SLOPFILE_TRANSCRIPTS:-$REPO/shared/transcripts}"
 
-WITH_LLAMA=1
-for arg in "$@"; do
-  case "$arg" in
-    --no-llama|--cloud) WITH_LLAMA=0 ;;
-    -h|--help)
-      echo "usage: $0 [--no-llama|--cloud]"
-      echo "  --no-llama  start only the slopfile daemon (for cloud providers); stop llama-server if running"
-      exit 0
-      ;;
-    *)
-      echo "error: unknown argument: $arg" >&2
-      exit 1
-      ;;
-  esac
+# Readiness probe respects SLOPFILE_ADDR (host:port or [ipv6]:port).
+_slopfile_host="${SLOPFILE_ADDR%:*}"
+_slopfile_port="${SLOPFILE_ADDR##*:}"
+_slopfile_host="${_slopfile_host#[}"
+_slopfile_host="${_slopfile_host%]}"
+_slopfile_host="${_slopfile_host:-127.0.0.1}"
+_slopfile_port="${_slopfile_port:-8787}"
+
+mkdir -p "$SLOPFILE_TRANSCRIPTS"
+
+"$REPO/docker/run.sh" up
+
+for _ in $(seq 1 100); do
+  if (echo >/dev/tcp/"$_slopfile_host"/"$_slopfile_port") 2>/dev/null; then
+    break
+  fi
+  sleep 0.1
 done
 
-if ! docker info >/dev/null 2>&1; then
-  echo "error: docker daemon is not running (or not usable)." >&2
-  echo "  start it first, then re-run:  $0" >&2
+if ! (echo >/dev/tcp/"$_slopfile_host"/"$_slopfile_port") 2>/dev/null; then
+  echo "error: slopfile control port not ready at ${SLOPFILE_ADDR}" >&2
+  echo "check: $REPO/docker/run.sh logs slopfile" >&2
   exit 1
 fi
 
-DEPLOY_ARGS=()
-if [ "$WITH_LLAMA" -eq 1 ]; then
-  "$REPO/docker/run.sh" up
+"$REPO/docker/run.sh" init 1 >/dev/null 2>&1 || true
+
+if [ "${SLOPFILE_OPEN_EDITOR:-0}" = "1" ]; then
+  nvim "$SLOPFILE_TRANSCRIPTS/1.md" -c Slopfile
 else
-  # Leave no model loaded if a previous run started the server.
-  docker stop clanker-llama >/dev/null 2>&1 || true
-  "$REPO/docker/run.sh" up --no-deps slopfile
-  DEPLOY_ARGS+=(--no-deps)
+  echo "slopfile running in docker (SLOPFILE_ADDR=$SLOPFILE_ADDR). Open your transcript and run your editor integration if desired."
 fi
-
-"$REPO/docker/run.sh" deploy "${DEPLOY_ARGS[@]}"
-SF="$REPO/target/release/sf"
-if [ ! -x "$SF" ]; then
-  if command -v cargo >/dev/null 2>&1; then
-    cargo build --release --bin sf
-  elif command -v nix >/dev/null 2>&1; then
-    nix develop -c cargo build --release --bin sf
-  else
-    echo "error: $SF missing and neither cargo nor nix is available to build it (the nvim plugin needs the host sf CLI)" >&2
-    exit 1
-  fi
-fi
-
-TRANSCRIPTS="$REPO/shared/transcripts"
-shopt -s nullglob
-sessions=( "$TRANSCRIPTS"/*.md )
-shopt -u nullglob
-if [ "${#sessions[@]}" -eq 0 ]; then
-  SESSION="$TRANSCRIPTS/1.md"
-  # Seed via the container: a host-run init would freeze host paths into the
-  # session's system prompt (skills dir, cwd) that the container can't resolve.
-  "$REPO/docker/run.sh" shell -c 'slopfile init /shared/transcripts/1.md'
-else
-  SESSION="$(ls -t -- "${sessions[@]}" | head -1)"
-fi
-
-exec nvim -c "let g:sf_bin='$SF'" -c "luafile $REPO/nvim/plugin/slopfile.lua" "$SESSION"

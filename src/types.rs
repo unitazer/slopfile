@@ -174,8 +174,8 @@ pub struct SseDelta {
   pub content: Option<String>,
   #[serde(default)]
   pub reasoning_content: Option<String>,
-  /// OpenAI's and OpenRouter's name for the same stream field. llama.cpp sends
-  /// `reasoning_content`, everything else sends `reasoning`.
+  /// OpenAI's and OpenRouter's name for the same stream field. Some servers send
+  /// `reasoning_content`, others send `reasoning`.
   #[serde(default, deserialize_with = "reasoning_or_ignored")]
   pub reasoning: Option<String>,
   #[serde(default)]
@@ -333,7 +333,7 @@ pub enum Confirmations {
 
 /// How hard the model should think, sent as the OpenAI-compatible `reasoning_effort`.
 ///
-/// llama-server passes this straight into the chat template as a kwarg
+/// Passed through to the provider's chat template / reasoning control where supported.
 /// (`reasoning_effort`), except `none`, which it turns into `enable_thinking=false`.
 /// So whether it does anything at all is up to the model's template: a model not
 /// trained with it ignores the kwarg silently. Qwen3.8's template accepts
@@ -345,7 +345,7 @@ pub enum Thinking {
   /// Omit the field and let the server decide (Qwen3.8 defaults to `xhigh`).
   #[default]
   Auto,
-  /// No thinking at all. Sent as `none`, which llama-server turns into
+  /// No thinking at all. Sent as `none`.
   /// `enable_thinking=false`.
   None,
   Low,
@@ -389,8 +389,7 @@ impl std::fmt::Display for Thinking {
 /// A named OpenAI-compatible endpoint, as written in `[providers.<name>]`.
 ///
 /// Only `base_url` is required; everything else has a sensible default for a plain
-/// OpenAI-compatible server. `llama = true` opts back in to llama.cpp's private extras
-/// (`/models/load`, `/abort`, `/tokenize`), which a hosted provider does not have.
+/// OpenAI-compatible server.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Provider {
   /// Root of the API. A trailing `/v1` is accepted and normalized away, since the request paths
@@ -401,9 +400,6 @@ pub struct Provider {
   /// `Authorization = "Bearer ${OPENROUTER_API_KEY}"`.
   #[serde(default)]
   pub headers: BTreeMap<String, String>,
-  /// This endpoint is a llama.cpp server: probe `/models/load`, `/abort` and `/tokenize`.
-  #[serde(default)]
-  pub llama: bool,
   /// How to spell the thinking knob. OpenAI reads `reasoning_effort`; OpenRouter's unified
   /// interface is a `reasoning` object, and the two are not interchangeable -- a model can
   /// advertise one and not the other.
@@ -411,10 +407,23 @@ pub struct Provider {
   pub reasoning_style: ReasoningStyle,
 }
 
+/// How runnable sessions are scheduled when more than one wants an API turn.
+///
+/// `sequential` keeps one session "hot" after a tool round so a local single-slot server can reuse
+/// its KV cache: after tool execution, the same session gets the next model request before others.
+/// `round_robin` rotates fairly across runnable sessions, which is better for cloud providers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SchedulingMode {
+  #[default]
+  Sequential,
+  RoundRobin,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ReasoningStyle {
-  /// `reasoning_effort: "high"` -- OpenAI's shape, and what llama-server wants.
+  /// `reasoning_effort: "high"` -- OpenAI's shape.
   #[default]
   Effort,
   /// `reasoning: { effort: "high" }` -- OpenRouter's unified shape.
@@ -428,17 +437,15 @@ pub struct Endpoint {
   /// Normalized root: no trailing slash, no trailing `/v1`.
   pub base: String,
   pub headers: BTreeMap<String, String>,
-  pub llama: bool,
   pub reasoning_style: ReasoningStyle,
 }
 
 impl Endpoint {
-  /// `llama-server`'s own root, for the implicit provider that `api_base` describes.
+  /// A plain OpenAI-compatible endpoint root (used when no named provider is configured).
   pub fn local(api_base: &str) -> Self {
     Self {
       base: normalize_base(api_base),
       headers: BTreeMap::new(),
-      llama: true,
       reasoning_style: ReasoningStyle::Effort,
     }
   }
@@ -451,11 +458,6 @@ impl Endpoint {
     } else {
       format!("{}/v1/{}", self.base, path)
     }
-  }
-
-  /// The raw root, for llama.cpp's endpoints that sit outside `/v1`.
-  pub fn raw_url(&self, path: &str) -> String {
-    format!("{}/{}", self.base, path.trim_start_matches('/'))
   }
 }
 
@@ -519,8 +521,8 @@ fn expand_env(value: &str, provider: &str, header: &str) -> Result<String, Strin
 #[serde(deny_unknown_fields)]
 pub struct AppConfig {
   pub confirmations: Confirmations,
-  /// The implicit, always-available endpoint. Used whenever a session names no provider, and is
-  /// assumed to be llama-server, since that is what it has always pointed at.
+  /// The implicit, always-available OpenAI-compatible endpoint. Used whenever a session names no
+  /// provider.
   pub api_base: String,
   /// Named endpoints a session can select by putting `provider = "<name>"` in its fence.
   pub providers: BTreeMap<String, Provider>,
@@ -537,8 +539,6 @@ pub struct AppConfig {
   pub default_session_model: String,
   pub tool_timeout_ms: u64,
   pub max_context_tokens: u32,
-  pub abort_restart_server: bool,
-  pub llama_container: String,
   /// Turns one `sf send` may spend before the harness stops the burst. 0 means no limit: the turn
   /// cap that used to sit here at a fixed 20 was a band-aid for a `bash` bug that forced the model
   /// to poll backgrounded jobs, and it outlived the bug.
@@ -564,6 +564,17 @@ pub struct AppConfig {
   /// ~50ms. Reduces SSD churn at the cost of live on-disk streaming progress.
   #[serde(default)]
   pub dont_kill_my_ssd: bool,
+  /// Maximum number of in-flight provider API requests across all sessions. Keep at 1 for a local
+  /// single-slot server; raise for cloud providers that can serve concurrent requests.
+  #[serde(default = "default_max_concurrent_api_requests")]
+  pub max_concurrent_api_requests: usize,
+  /// Maximum number of session worker tasks the sweep may run at once.
+  #[serde(default = "default_max_concurrent_sessions")]
+  pub max_concurrent_sessions: usize,
+  /// Scheduling policy for API turns. `sequential` preserves KV-cache locality by continuing the
+  /// same session after a tool round; `round_robin` alternates fairly.
+  #[serde(default)]
+  pub session_scheduling: SchedulingMode,
 }
 
 fn default_api_base() -> String {
@@ -590,12 +601,6 @@ fn default_tool_timeout_ms() -> u64 {
 fn default_max_context() -> u32 {
   96_000
 }
-fn default_abort_restart_server() -> bool {
-  true
-}
-fn default_llama_container() -> String {
-  "clanker-llama".to_string()
-}
 fn default_subagent_max_depth() -> u32 {
   2
 }
@@ -604,6 +609,12 @@ fn default_true() -> bool {
 }
 fn default_compaction_reminder() -> String {
   ", please compact!".to_string()
+}
+fn default_max_concurrent_api_requests() -> usize {
+  1
+}
+fn default_max_concurrent_sessions() -> usize {
+  4
 }
 
 impl Default for AppConfig {
@@ -620,14 +631,15 @@ impl Default for AppConfig {
       default_session_model: default_session_model(),
       tool_timeout_ms: default_tool_timeout_ms(),
       max_context_tokens: default_max_context(),
-      abort_restart_server: default_abort_restart_server(),
-      llama_container: default_llama_container(),
       burst_max_turns: 0,
       tell_model_context_size: default_true(),
       what_to_tell_when_above_reminder_threshold: default_compaction_reminder(),
       compaction_reminder_threshold: None,
       subagent_max_depth: default_subagent_max_depth(),
       dont_kill_my_ssd: false,
+      max_concurrent_api_requests: default_max_concurrent_api_requests(),
+      max_concurrent_sessions: default_max_concurrent_sessions(),
+      session_scheduling: SchedulingMode::default(),
     }
   }
 }
@@ -706,7 +718,6 @@ impl AppConfig {
     Ok(Endpoint {
       base: normalize_base(&provider.base_url),
       headers,
-      llama: provider.llama,
       reasoning_style: provider.reasoning_style,
     })
   }
@@ -814,13 +825,14 @@ sweep_interval_ms = 250
 {model}
 tool_timeout_ms = 30000
 max_context_tokens = 90000
-abort_restart_server = true
-llama_container = "test-llama"
 burst_max_turns = 0
 tell_model_context_size = true
 what_to_tell_when_above_reminder_threshold = ", please compact!"
 subagent_max_depth = 2
 dont_kill_my_ssd = false
+max_concurrent_api_requests = 1
+max_concurrent_sessions = 4
+session_scheduling = "sequential"
 {top}
 [providers]
 {providers}
@@ -844,7 +856,6 @@ mod tests {
       Provider {
         base_url: "https://openrouter.ai/api/v1".to_string(),
         headers: BTreeMap::new(),
-        llama: false,
         reasoning_style: ReasoningStyle::Effort,
       },
     );
@@ -870,16 +881,14 @@ mod tests {
       ep.url("chat/completions"),
       "https://openrouter.ai/api/v1/chat/completions"
     );
-    assert_eq!(ep.raw_url("abort"), "https://openrouter.ai/api/abort");
   }
 
   #[test]
-  fn no_provider_named_means_the_llama_server() {
+  fn no_provider_named_means_the_configured_api_base() {
     let ep = AppConfig::default()
       .endpoint(None, &BTreeMap::new())
       .unwrap();
     assert_eq!(ep.base, "http://127.0.0.1:8080");
-    assert!(ep.llama, "api_base is a llama-server by assumption");
     assert!(ep.headers.is_empty());
   }
 
@@ -888,7 +897,6 @@ mod tests {
     let cfg = cfg_with("openrouter");
     let ep = cfg.endpoint(Some("openrouter"), &BTreeMap::new()).unwrap();
     assert_eq!(ep.base, "https://openrouter.ai/api");
-    assert!(!ep.llama, "a hosted provider has no /tokenize or /abort");
   }
 
   #[test]
@@ -995,13 +1003,12 @@ mod tests {
   }
 
   #[test]
-  fn a_transcript_header_also_reaches_the_implicit_llama_endpoint() {
+  fn a_transcript_header_also_reaches_the_implicit_endpoint() {
     // Naming no provider means api_base, but a key in the fence should still be sent.
     let extra = BTreeMap::from([("Authorization".to_string(), "sk-local".to_string())]);
     let ep = AppConfig::default().endpoint(None, &extra).unwrap();
     assert_eq!(ep.base, "http://127.0.0.1:8080");
     assert_eq!(ep.headers["authorization"], "sk-local");
-    assert!(ep.llama);
   }
 
   #[test]
@@ -1032,13 +1039,11 @@ base_url = "https://openrouter.ai/api/v1"
 Authorization = "Bearer sk-or-v1-literal"
 "HTTP-Referer" = "http://localhost"
 
-[providers.a_second_llama]
-base_url = "http://gpu-box:8080"
-llama = true"#,
+[providers.local_box]
+base_url = "http://gpu-box:8080""#,
     ))
     .unwrap();
     assert_eq!(cfg.providers.len(), 2);
-    assert!(cfg.providers["a_second_llama"].llama);
     let ep = cfg.endpoint(None, &BTreeMap::new()).unwrap();
     assert_eq!(ep.base, "https://openrouter.ai/api");
     // Lower-cased on the way in: header names are case-insensitive, and folding them here is what

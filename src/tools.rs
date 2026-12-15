@@ -1,9 +1,11 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{create_dir_all, read_to_string};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::process::Command;
 
@@ -19,6 +21,134 @@ const DEFAULT_READ_LIMIT: usize = 200;
 /// Markdown under a configured extra root is a skill: prose, often longer than 200 lines, meant to
 /// be read as a whole.
 const SKILL_READ_LIMIT: usize = 1_000;
+const MAX_FINISHED_JOBS_KEPT: usize = 64;
+const JOB_OUTPUT_READ_CAP: usize = 30_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStatus {
+  Running,
+  Exited { code: Option<i32> },
+  Killed,
+  Failed { error: String },
+}
+
+impl JobStatus {
+  fn is_done(&self) -> bool {
+    !matches!(self, JobStatus::Running)
+  }
+  fn label(&self) -> String {
+    match self {
+      JobStatus::Running => "running".to_string(),
+      JobStatus::Exited { code: Some(c) } => format!("exited({c})"),
+      JobStatus::Exited { code: None } => "exited(signal)".to_string(),
+      JobStatus::Killed => "killed".to_string(),
+      JobStatus::Failed { error } => format!("failed: {error}"),
+    }
+  }
+}
+
+#[derive(Debug, Clone)]
+pub struct JobEntry {
+  pub id: String,
+  pub command: String,
+  pub pid: Option<u32>,
+  pub log_path: PathBuf,
+  pub status: JobStatus,
+  pub started_at_ms: u64,
+  pub finished_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Default)]
+pub struct JobRegistryInner {
+  next_id: u64,
+  jobs: BTreeMap<String, JobEntry>,
+}
+
+pub type JobRegistry = Arc<Mutex<JobRegistryInner>>;
+
+pub fn new_job_registry() -> JobRegistry {
+  Arc::new(Mutex::new(JobRegistryInner::default()))
+}
+
+/// Per-session background job registry. Persists across drive/tool invocations so
+/// `job list/status/output/kill` sees jobs started in earlier turns/sweeps for the same session.
+pub fn job_registry_for_session(path: &Path) -> JobRegistry {
+  static JOBS: OnceLock<Mutex<BTreeMap<PathBuf, JobRegistry>>> = OnceLock::new();
+  let map = JOBS.get_or_init(|| Mutex::new(BTreeMap::new()));
+  let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+  let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
+  // Opportunistic cleanup: drop entries for deleted transcripts to bound growth.
+  map.retain(|p, _| p.exists());
+  if let Some(existing) = map.get(&key) {
+    return existing.clone();
+  }
+  if map.len() > 256 {
+    map.clear();
+  }
+  let reg = new_job_registry();
+  map.insert(key, reg.clone());
+  reg
+}
+
+impl JobRegistryInner {
+  fn alloc_id(&mut self) -> String {
+    self.next_id += 1;
+    format!("job-{}-{}", self.next_id, now_ms())
+  }
+
+  fn insert(&mut self, entry: JobEntry) {
+    self.jobs.insert(entry.id.clone(), entry);
+    self.cleanup_finished();
+  }
+
+  fn cleanup_finished(&mut self) {
+    let finished: Vec<String> = self
+      .jobs
+      .iter()
+      .filter(|(_, j)| j.status.is_done())
+      .map(|(id, _)| id.clone())
+      .collect();
+    if finished.len() <= MAX_FINISHED_JOBS_KEPT {
+      return;
+    }
+    let drop_n = finished.len() - MAX_FINISHED_JOBS_KEPT;
+    for id in finished.into_iter().take(drop_n) {
+      self.jobs.remove(&id);
+    }
+  }
+
+  fn get(&self, id: &str) -> Option<JobEntry> {
+    self.jobs.get(id).cloned()
+  }
+
+  fn list(&self) -> Vec<JobEntry> {
+    self.jobs.values().cloned().collect()
+  }
+
+  fn set_status(&mut self, id: &str, status: JobStatus) {
+    if let Some(job) = self.jobs.get_mut(id) {
+      // Don't overwrite an explicit kill with a later waiter exit.
+      if matches!(job.status, JobStatus::Killed) && !matches!(status, JobStatus::Killed) {
+        if job.finished_at_ms.is_none() {
+          job.finished_at_ms = Some(now_ms());
+        }
+        return;
+      }
+      job.status = status;
+      if job.finished_at_ms.is_none() {
+        job.finished_at_ms = Some(now_ms());
+      }
+    }
+  }
+}
+
+fn now_ms() -> u64 {
+  SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .unwrap_or_default()
+    .as_millis() as u64
+}
 
 pub fn definitions() -> Vec<ToolDefinition> {
   vec![
@@ -62,14 +192,28 @@ pub fn definitions() -> Vec<ToolDefinition> {
     ),
     tool_def(
       "bash",
-      "Run a shell command via `sh -c` in the workdir (or a subdirectory of it). Killed after the configured timeout; output is truncated to 30k chars.",
+      "Run a shell command via `sh -c` in the workdir (or a subdirectory of it). Foreground (default): waits for completion, killed after the configured timeout; output is truncated to 30k chars. Background (`background=true`): starts the command, returns immediately with a job id/pid/log path; use the `job` tool to poll status/output or kill it.",
       json!({
           "type": "object",
           "properties": {
               "command": { "type": "string", "description": "Shell command line to run" },
-              "cwd": { "type": "string", "description": "Working directory relative to the workdir; defaults to the workdir root" }
+              "cwd": { "type": "string", "description": "Working directory relative to the workdir; defaults to the workdir root" },
+              "background": { "type": "boolean", "description": "If true, start the command in background and return immediately with a job handle", "default": false }
           },
           "required": ["command"]
+      }),
+    ),
+    tool_def(
+      "job",
+      "Inspect or control background jobs started by `bash` with `background=true`. Actions: `list` (all jobs), `status` (one job), `output` (read log tail), `kill` (terminate).",
+      json!({
+          "type": "object",
+          "properties": {
+              "action": { "type": "string", "enum": ["list", "status", "output", "kill"], "description": "Job control action" },
+              "id": { "type": "string", "description": "Job id (required for status/output/kill)" },
+              "tail_chars": { "type": "integer", "description": "For output: return at most this many trailing chars (default 30000)", "default": 30000 }
+          },
+          "required": ["action"]
       }),
     ),
     tool_def(
@@ -142,6 +286,29 @@ pub fn definitions() -> Vec<ToolDefinition> {
           "required": ["data"]
       }),
     ),
+    tool_def(
+      "session",
+      "Manage slopfile sessions (context windows). Actions: `list` (show sessions and status), `status` (one session), `create` (new session transcript), `kill` (abort+disarm; non-resumable until resume/send), `resume` (arm/unpark existing session), `send` (arm/unpark; alias of resume). Session names are bare transcript stems inside the configured transcripts directory.",
+      json!({
+          "type": "object",
+          "properties": {
+              "action": { "type": "string", "enum": ["list", "status", "create", "kill", "resume", "send"], "description": "Session management action" },
+              "session": { "type": "string", "description": "Session name/stem (required for status/create/kill/resume/send)" }
+          },
+          "required": ["action"]
+      }),
+    ),
+    tool_def(
+      "llm_status",
+      "Show LLM/API status for this session: provider, endpoint, model, effective max context window/budget (configured), prompt/output budget, and token-measurement source / last measured prompt sample when known. Use this to understand context limits.",
+      json!({
+          "type": "object",
+          "properties": {
+              "session": { "type": "string", "description": "Optional session name/stem. Defaults to the current session." }
+          },
+          "required": []
+      }),
+    ),
   ]
 }
 
@@ -164,6 +331,28 @@ pub async fn run(
   extra_read_roots: &[PathBuf],
   context_file: Option<&Path>,
 ) -> ToolResult {
+  let jobs = new_job_registry();
+  run_with_jobs(
+    name,
+    arguments_json,
+    workdir,
+    timeout_ms,
+    extra_read_roots,
+    context_file,
+    &jobs,
+  )
+  .await
+}
+
+pub async fn run_with_jobs(
+  name: &str,
+  arguments_json: &str,
+  workdir: PathBuf,
+  timeout_ms: u64,
+  extra_read_roots: &[PathBuf],
+  context_file: Option<&Path>,
+  jobs: &JobRegistry,
+) -> ToolResult {
   let args: Value = match serde_json::from_str(arguments_json) {
     Ok(v) => v,
     Err(e) => return ToolResult::err(format!("bad arguments json: {e}")),
@@ -172,7 +361,8 @@ pub async fn run(
     "read" => read(&workdir, extra_read_roots, &args, context_file),
     "write" => write(&workdir, &args, context_file),
     "edit" => edit(&workdir, &args, context_file),
-    "bash" => bash(&workdir, &args, timeout_ms).await,
+    "bash" => bash(&workdir, &args, timeout_ms, jobs).await,
+    "job" => job_tool(&args, jobs).await,
     "grep" => grep(&workdir, &args),
     "find" => find(&workdir, &args),
     "ls" => ls(&workdir, &args),
@@ -422,10 +612,17 @@ fn edit(workdir: &Path, args: &Value, context_file: Option<&Path>) -> ToolResult
   ToolResult::ok(format!("edited {path_str}"))
 }
 
-async fn bash(workdir: &Path, args: &Value, timeout_ms: u64) -> ToolResult {
+async fn bash(workdir: &Path, args: &Value, timeout_ms: u64, jobs: &JobRegistry) -> ToolResult {
   let command = arg!("bash", args, "command");
   let cwd_arg = args.get("cwd").and_then(Value::as_str).unwrap_or(".");
+  let background = args
+    .get("background")
+    .and_then(Value::as_bool)
+    .unwrap_or(false);
   let cwd = path!(workdir, cwd_arg);
+  if background {
+    return bash_background(workdir, command, &cwd, jobs).await;
+  }
   let mut child = match Command::new("sh")
     .arg("-c")
     .arg(command)
@@ -520,6 +717,242 @@ async fn bash(workdir: &Path, args: &Value, timeout_ms: u64) -> ToolResult {
     // A signal death we did not cause is a genuine crash.
     (false, None, false) => ToolResult::err(format!("bash: killed by signal:\n{combined}")),
   }
+}
+
+async fn bash_background(
+  workdir: &Path,
+  command: &str,
+  cwd: &Path,
+  jobs: &JobRegistry,
+) -> ToolResult {
+  let jobs_dir = workdir.join(".slopfile").join("jobs");
+  if let Err(e) = create_dir_all(&jobs_dir) {
+    return ToolResult::err(format!(
+      "bash(background): cannot create jobs dir {}: {e}",
+      jobs_dir.display()
+    ));
+  }
+  let id = {
+    let mut reg = jobs.lock().unwrap_or_else(|e| e.into_inner());
+    reg.alloc_id()
+  };
+  let log_path = jobs_dir.join(format!("{id}.log"));
+  let log_file = match std::fs::OpenOptions::new()
+    .create(true)
+    .write(true)
+    .truncate(true)
+    .open(&log_path)
+  {
+    Ok(f) => f,
+    Err(e) => {
+      return ToolResult::err(format!(
+        "bash(background): cannot open log {}: {e}",
+        log_path.display()
+      ));
+    }
+  };
+  let log_err = match log_file.try_clone() {
+    Ok(f) => f,
+    Err(e) => return ToolResult::err(format!("bash(background): cannot clone log handle: {e}")),
+  };
+
+  let mut child = match Command::new("sh")
+    .arg("-c")
+    .arg(command)
+    .current_dir(cwd)
+    .stdin(Stdio::null())
+    .stdout(Stdio::from(log_file))
+    .stderr(Stdio::from(log_err))
+    .kill_on_drop(false)
+    .process_group(0)
+    .spawn()
+  {
+    Ok(c) => c,
+    Err(e) => return ToolResult::err(format!("bash(background): failed to spawn sh: {e}")),
+  };
+  let pid = child.id();
+  let started_at_ms = now_ms();
+  {
+    let mut reg = jobs.lock().unwrap_or_else(|e| e.into_inner());
+    reg.insert(JobEntry {
+      id: id.clone(),
+      command: command.to_string(),
+      pid,
+      log_path: log_path.clone(),
+      status: JobStatus::Running,
+      started_at_ms,
+      finished_at_ms: None,
+    });
+  }
+
+  let jobs_clone = jobs.clone();
+  let id_clone = id.clone();
+  tokio::spawn(async move {
+    let status = child.wait().await;
+    let new_status = match status {
+      Ok(s) => JobStatus::Exited { code: s.code() },
+      Err(e) => JobStatus::Failed {
+        error: e.to_string(),
+      },
+    };
+    let mut reg = jobs_clone.lock().unwrap_or_else(|e| e.into_inner());
+    reg.set_status(&id_clone, new_status);
+  });
+
+  ToolResult::ok(format!(
+    "started background job\nid: {id}\npid: {}\nlog: {}\nuse `job` tool with action=status/output/kill and id=\"{id}\"",
+    pid
+      .map(|p| p.to_string())
+      .unwrap_or_else(|| "?".to_string()),
+    log_path.display()
+  ))
+}
+
+async fn job_tool(args: &Value, jobs: &JobRegistry) -> ToolResult {
+  let action = arg!("job", args, "action");
+  match action {
+    "list" => {
+      // Opportunistic cleanup happens on insert; still present a stable view.
+      let mut items = {
+        let reg = jobs.lock().unwrap_or_else(|e| e.into_inner());
+        reg.list()
+      };
+      if items.is_empty() {
+        return ToolResult::ok("no jobs");
+      }
+      items.sort_by(|a, b| a.id.cmp(&b.id));
+      let mut out = String::new();
+      for j in items {
+        out.push_str(&format!(
+          "{}\t{}\tpid={}\tlog={}\tcmd={}\n",
+          j.id,
+          j.status.label(),
+          j.pid.map(|p| p.to_string()).unwrap_or_else(|| "?".into()),
+          j.log_path.display(),
+          truncate_inline(&j.command, 120)
+        ));
+      }
+      ToolResult::ok(out)
+    }
+    "status" => {
+      let id = arg!("job", args, "id");
+      let job = {
+        let reg = jobs.lock().unwrap_or_else(|e| e.into_inner());
+        reg.get(id)
+      };
+      let Some(j) = job else {
+        return ToolResult::err(format!("job: unknown id {id}"));
+      };
+      let mut out = format!(
+        "id: {}\nstatus: {}\npid: {}\nlog: {}\nstarted_at_ms: {}\nfinished_at_ms: {}\ncommand: {}",
+        j.id,
+        j.status.label(),
+        j.pid.map(|p| p.to_string()).unwrap_or_else(|| "?".into()),
+        j.log_path.display(),
+        j.started_at_ms,
+        j.finished_at_ms
+          .map(|v| v.to_string())
+          .unwrap_or_else(|| "-".into()),
+        j.command
+      );
+      // If running, also show a quick exit hint by checking process existence? No, status is tracked by waiter.
+      let _ = &mut out;
+      ToolResult::ok(out)
+    }
+    "output" => {
+      let id = arg!("job", args, "id");
+      let tail_chars = args
+        .get("tail_chars")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(JOB_OUTPUT_READ_CAP);
+      let tail_chars = tail_chars.clamp(1, JOB_OUTPUT_READ_CAP);
+      let job = {
+        let reg = jobs.lock().unwrap_or_else(|e| e.into_inner());
+        reg.get(id)
+      };
+      let Some(j) = job else {
+        return ToolResult::err(format!("job: unknown id {id}"));
+      };
+      let bytes = match std::fs::read(&j.log_path) {
+        Ok(b) => b,
+        Err(e) => {
+          return ToolResult::err(format!(
+            "job: cannot read log {}: {e}",
+            j.log_path.display()
+          ));
+        }
+      };
+      let text = String::from_utf8_lossy(&bytes).to_string();
+      let out = tail_chars_str(&text, tail_chars);
+      let mut header = format!(
+        "id: {}\nstatus: {}\nlog: {}\n---\n",
+        j.id,
+        j.status.label(),
+        j.log_path.display()
+      );
+      header.push_str(&out);
+      ToolResult::ok(header)
+    }
+    "kill" => {
+      let id = arg!("job", args, "id");
+      let job = {
+        let reg = jobs.lock().unwrap_or_else(|e| e.into_inner());
+        reg.get(id)
+      };
+      let Some(j) = job else {
+        return ToolResult::err(format!("job: unknown id {id}"));
+      };
+      if j.status.is_done() {
+        return ToolResult::ok(format!("job {} already {}", j.id, j.status.label()));
+      }
+      let mut killed_any = false;
+      if let Some(pid) = j.pid {
+        // Kill process group first (matches foreground behavior).
+        let _ = std::process::Command::new("kill")
+          .args(["-9", &format!("-{pid}")])
+          .stderr(Stdio::null())
+          .status();
+        let _ = std::process::Command::new("kill")
+          .args(["-9", &pid.to_string()])
+          .stderr(Stdio::null())
+          .status();
+        killed_any = true;
+      }
+      {
+        let mut reg = jobs.lock().unwrap_or_else(|e| e.into_inner());
+        reg.set_status(&j.id, JobStatus::Killed);
+      }
+      if killed_any {
+        ToolResult::ok(format!("killed job {} (pid {})", j.id, j.pid.unwrap_or(0)))
+      } else {
+        ToolResult::ok(format!("job {} marked killed (no pid known)", j.id))
+      }
+    }
+    other => ToolResult::err(format!(
+      "job: unknown action '{other}' (expected list|status|output|kill)"
+    )),
+  }
+}
+
+fn truncate_inline(s: &str, max: usize) -> String {
+  let one_line = s.replace('\n', "\\n");
+  if one_line.chars().count() <= max {
+    return one_line;
+  }
+  let mut out: String = one_line.chars().take(max).collect();
+  out.push_str("...");
+  out
+}
+
+fn tail_chars_str(s: &str, max_chars: usize) -> String {
+  let count = s.chars().count();
+  if count <= max_chars {
+    return s.to_string();
+  }
+  let skip = count - max_chars;
+  let tail: String = s.chars().skip(skip).collect();
+  format!("...[truncated to last {max_chars} chars]\n{tail}")
 }
 
 fn grep(workdir: &Path, args: &Value) -> ToolResult {
@@ -830,10 +1263,122 @@ mod tests {
     run(name, &args.to_string(), dir, 30_000, &[], None).await
   }
 
-  const TRANSCRIPT: &str = "```toml\nmodel = \"m\"\nthinking = \"auto\"\n```\n<!-- slopfile:begin -->\n<!-- slopfile:system -->\nSys.\n<!-- /slopfile -->\n<!-- slopfile:turn -->\n<!-- slopfile:user -->\nhi\n<!-- /slopfile -->\n<!-- slopfile:assistant -->\nyo\n<!-- /slopfile -->\n<!-- /slopfile -->\n<!-- slopfile:input -->\n";
+  const TRANSCRIPT: &str = "```toml\nmodel = \"m\"\nthinking = \"auto\"\n```\n@slop begin\n@slop system\nSys.\n@end\n@slop turn\n@slop user\nhi\n@end\n@slop assistant\nyo\n@end\n@end\n@slop input\n";
 
   async fn ctx(name: &str, args: Value, wd: PathBuf, context: &Path) -> ToolResult {
     run(name, &args.to_string(), wd, 30_000, &[], Some(context)).await
+  }
+
+  #[tokio::test]
+  async fn job_registry_persists_per_session_across_invocations() {
+    let wd_a = test_dir("job-reg-a");
+    let wd_b = test_dir("job-reg-b");
+    let session_a = wd_a.join("session.md");
+    let session_b = wd_b.join("session.md");
+    fs::write(&session_a, TRANSCRIPT).expect("seed session a");
+    fs::write(&session_b, TRANSCRIPT).expect("seed session b");
+
+    // "First drive/tool execution context": start a background job using the session registry.
+    let reg_a1 = job_registry_for_session(&session_a);
+    let started = run_with_jobs(
+      "bash",
+      &json!({"command": "echo hello-from-job", "background": true}).to_string(),
+      wd_a.clone(),
+      30_000,
+      &[],
+      None,
+      &reg_a1,
+    )
+    .await;
+    assert!(started.ok, "background start failed: {}", started.output);
+    let id_line = started
+      .output
+      .lines()
+      .find(|l| l.starts_with("id: "))
+      .expect("job id in output");
+    let job_id = id_line.trim_start_matches("id: ").trim().to_string();
+
+    // Wait briefly for the quick command to finish so status is stable (not required for visibility).
+    for _ in 0..40 {
+      let st = run_with_jobs(
+        "job",
+        &json!({"action":"status","id": job_id}).to_string(),
+        wd_a.clone(),
+        30_000,
+        &[],
+        None,
+        &reg_a1,
+      )
+      .await;
+      if st.ok && !st.output.contains("status: running") {
+        break;
+      }
+      tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    // "Subsequent invocation": a fresh lookup for the same session sees the same job.
+    let reg_a2 = job_registry_for_session(&session_a);
+    let listed = run_with_jobs(
+      "job",
+      &json!({"action":"status","id": job_id}).to_string(),
+      wd_a.clone(),
+      30_000,
+      &[],
+      None,
+      &reg_a2,
+    )
+    .await;
+    assert!(
+      listed.ok,
+      "job should be visible in later invocation: {}",
+      listed.output
+    );
+    assert!(listed.output.contains(&job_id), "{}", listed.output);
+    assert!(
+      listed.output.contains("hello-from-job") || listed.output.contains("status:"),
+      "{}",
+      listed.output
+    );
+
+    let output = run_with_jobs(
+      "job",
+      &json!({"action":"output","id": job_id}).to_string(),
+      wd_a.clone(),
+      30_000,
+      &[],
+      None,
+      &reg_a2,
+    )
+    .await;
+    assert!(
+      output.ok,
+      "job output should be readable: {}",
+      output.output
+    );
+    assert!(
+      output.output.contains("hello-from-job"),
+      "{}",
+      output.output
+    );
+
+    // Per-session isolation: different session must not see session A's jobs.
+    let reg_b = job_registry_for_session(&session_b);
+    let cross = run_with_jobs(
+      "job",
+      &json!({"action":"status","id": job_id}).to_string(),
+      wd_b.clone(),
+      30_000,
+      &[],
+      None,
+      &reg_b,
+    )
+    .await;
+    assert!(
+      !cross.ok,
+      "other session must not see job: {}",
+      cross.output
+    );
+    assert!(cross.output.contains("unknown id"), "{}", cross.output);
   }
 
   #[tokio::test]
@@ -855,11 +1400,7 @@ mod tests {
       "own context file must be readable: {}",
       read.output
     );
-    assert!(
-      read.output.contains("<!-- slopfile:user -->"),
-      "{}",
-      read.output
-    );
+    assert!(read.output.contains("@slop user"), "{}", read.output);
 
     let edit = ctx(
       "edit",
@@ -880,7 +1421,7 @@ mod tests {
       "write",
       json!({
         "path": context.to_string_lossy(),
-        "content": "```toml\nmodel = \"m\"\n```\n<!-- slopfile:begin -->\n<!-- slopfile:system -->\nSys.\n<!-- /slopfile -->\n<!-- slopfile:input -->\n"
+        "content": "```toml\nmodel = \"m\"\n```\n@slop begin\n@slop system\nSys.\n@end\n@slop input\n"
       }),
       wd.clone(),
       &context,
@@ -906,6 +1447,171 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn bash_background_job_can_be_polled_and_killed() {
+    let dir = test_dir("bg-job");
+    let jobs = new_job_registry();
+    let start = run_with_jobs(
+      "bash",
+      &json!({"command":"sleep 5; echo done", "background": true}).to_string(),
+      dir.clone(),
+      30_000,
+      &[],
+      None,
+      &jobs,
+    )
+    .await;
+    assert!(start.ok, "start failed: {}", start.output);
+    assert!(
+      start.output.contains("started background job"),
+      "{}",
+      start.output
+    );
+    assert!(start.output.contains("id: job-"), "{}", start.output);
+    // extract id
+    let id = start
+      .output
+      .lines()
+      .find_map(|l| l.strip_prefix("id: "))
+      .expect("id line")
+      .trim()
+      .to_string();
+
+    let status = run_with_jobs(
+      "job",
+      &json!({"action":"status","id": id}).to_string(),
+      dir.clone(),
+      30_000,
+      &[],
+      None,
+      &jobs,
+    )
+    .await;
+    assert!(status.ok, "status failed: {}", status.output);
+    assert!(
+      status.output.contains("status: running") || status.output.contains("status: exited"),
+      "{}",
+      status.output
+    );
+
+    let listed = run_with_jobs(
+      "job",
+      &json!({"action":"list"}).to_string(),
+      dir.clone(),
+      30_000,
+      &[],
+      None,
+      &jobs,
+    )
+    .await;
+    assert!(listed.ok, "list failed: {}", listed.output);
+    assert!(listed.output.contains(&id), "{}", listed.output);
+
+    let killed = run_with_jobs(
+      "job",
+      &json!({"action":"kill","id": id}).to_string(),
+      dir.clone(),
+      30_000,
+      &[],
+      None,
+      &jobs,
+    )
+    .await;
+    assert!(killed.ok, "kill failed: {}", killed.output);
+
+    // give waiter a moment
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let status2 = run_with_jobs(
+      "job",
+      &json!({"action":"status","id": id}).to_string(),
+      dir.clone(),
+      30_000,
+      &[],
+      None,
+      &jobs,
+    )
+    .await;
+    assert!(status2.ok, "status2 failed: {}", status2.output);
+    assert!(
+      status2.output.contains("killed") || status2.output.contains("exited"),
+      "{}",
+      status2.output
+    );
+
+    let output = run_with_jobs(
+      "job",
+      &json!({"action":"output","id": id}).to_string(),
+      dir.clone(),
+      30_000,
+      &[],
+      None,
+      &jobs,
+    )
+    .await;
+    assert!(output.ok, "output failed: {}", output.output);
+    assert!(output.output.contains("log:"), "{}", output.output);
+
+    let _ = fs::remove_dir_all(&dir);
+  }
+
+  #[tokio::test]
+  async fn bash_background_job_captures_output() {
+    let dir = test_dir("bg-job-out");
+    let jobs = new_job_registry();
+    let start = run_with_jobs(
+      "bash",
+      &json!({"command":"echo hello-bg; echo err-bg 1>&2", "background": true}).to_string(),
+      dir.clone(),
+      30_000,
+      &[],
+      None,
+      &jobs,
+    )
+    .await;
+    assert!(start.ok, "{}", start.output);
+    let id = start
+      .output
+      .lines()
+      .find_map(|l| l.strip_prefix("id: "))
+      .unwrap()
+      .trim()
+      .to_string();
+    // wait for completion
+    for _ in 0..50 {
+      let st = run_with_jobs(
+        "job",
+        &json!({"action":"status","id": id}).to_string(),
+        dir.clone(),
+        30_000,
+        &[],
+        None,
+        &jobs,
+      )
+      .await;
+      if st.output.contains("exited")
+        || st.output.contains("failed")
+        || st.output.contains("killed")
+      {
+        break;
+      }
+      tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let out = run_with_jobs(
+      "job",
+      &json!({"action":"output","id": id}).to_string(),
+      dir.clone(),
+      30_000,
+      &[],
+      None,
+      &jobs,
+    )
+    .await;
+    assert!(out.ok, "{}", out.output);
+    assert!(out.output.contains("hello-bg"), "{}", out.output);
+    assert!(out.output.contains("err-bg"), "{}", out.output);
+    let _ = fs::remove_dir_all(&dir);
+  }
+
+  #[tokio::test]
   async fn context_edits_that_would_break_the_session_are_refused() {
     let wd = test_dir("ctx-refuse");
     let outside = test_dir("ctx-refuse-outside");
@@ -914,7 +1620,7 @@ mod tests {
 
     let no_header = ctx(
       "write",
-      json!({"path": context.to_string_lossy(), "content": "<!-- slopfile:user -->\nhi\n<!-- /slopfile -->\n"}),
+      json!({"path": context.to_string_lossy(), "content": "@slop user\nhi\n@end\n"}),
       wd.clone(),
       &context,
     )
@@ -933,7 +1639,7 @@ mod tests {
 
     let no_turns = ctx(
       "write",
-      json!({"path": context.to_string_lossy(), "content": "```toml\nmodel = \"m\"\n```\n<!-- slopfile:begin -->\n<!-- slopfile:input -->\n"}),
+      json!({"path": context.to_string_lossy(), "content": "```toml\nmodel = \"m\"\n```\n@slop begin\n@slop input\n"}),
       wd.clone(),
       &context,
     )
@@ -963,8 +1669,7 @@ mod tests {
   #[tokio::test]
   async fn reads_are_not_gated_on_file_contents() {
     let wd = test_dir("read-any");
-    let transcript =
-      "```toml\nmodel = \"m\"\n```\n<!-- slopfile:begin -->\n<!-- slopfile:input -->\n";
+    let transcript = "```toml\nmodel = \"m\"\n```\n@slop begin\n@slop input\n";
     t(
       "write",
       json!({"path": "transcript.md", "content": transcript}),
@@ -981,7 +1686,7 @@ mod tests {
 
     let r = t("read", json!({"path": "transcript.md"}), wd.clone()).await;
     assert!(r.ok, "a region file is ordinary text now: {}", r.output);
-    assert!(r.output.contains("slopfile:input"), "{}", r.output);
+    assert!(r.output.contains("@slop input"), "{}", r.output);
 
     let ok = t("read", json!({"path": "plain.md"}), wd.clone()).await;
     assert!(ok.ok, "plain read should succeed: {}", ok.output);
@@ -1448,7 +2153,18 @@ mod tests {
     assert_eq!(
       names,
       [
-        "read", "write", "edit", "bash", "grep", "find", "ls", "subagent", "question"
+        "read",
+        "write",
+        "edit",
+        "bash",
+        "job",
+        "grep",
+        "find",
+        "ls",
+        "subagent",
+        "question",
+        "session",
+        "llm_status"
       ]
     );
     for d in &defs {

@@ -1,7 +1,6 @@
 pub mod api;
 pub mod control;
 pub mod daemon;
-pub mod docker;
 pub mod flow;
 pub mod prompt;
 pub mod questions;
@@ -91,29 +90,52 @@ pub fn load_app_config() -> types::AppConfig {
   if let Ok(v) = var("SLOPFILE_WORKDIR") {
     cfg.workdir = v;
   }
-  if let Ok(v) = var("SLOPFILE_ABORT_RESTART") {
-    cfg.abort_restart_server = v != "0" && !v.eq_ignore_ascii_case("false");
-  }
   if let Ok(v) = var("SLOPFILE_BURST_MAX_TURNS") {
     cfg.burst_max_turns = v.parse().unwrap_or(cfg.burst_max_turns);
-  }
-  if let Ok(v) = var("SLOPFILE_LLAMA_CONTAINER") {
-    cfg.llama_container = v;
   }
   cfg
 }
 
 pub fn scan_transcripts(dir: &str) -> Result<Vec<PathBuf>, String> {
+  let root = Path::new(dir);
   let mut out = Vec::new();
-  for entry in std::fs::read_dir(dir).map_err(|e| format!("{dir}: {e}"))? {
+  scan_transcripts_recursive(root, &mut out)?;
+  out.sort();
+  Ok(out)
+}
+
+fn scan_transcripts_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+  let entries = match std::fs::read_dir(dir) {
+    Ok(e) => e,
+    Err(e) => return Err(format!("{}: {e}", dir.display())),
+  };
+  for entry in entries {
     let entry = entry.map_err(|e| e.to_string())?;
     let p = entry.path();
-    if p.is_file() && p.extension().is_some_and(|e| e == "md") {
+    let name = entry.file_name();
+    let name = name.to_string_lossy();
+    // Skip hidden/temp-ish dirs and files (., .., .git, .tmp, etc.)
+    if name.starts_with('.') {
+      continue;
+    }
+    // Skip common temp/backup noise.
+    if name.ends_with('~') || name.ends_with(".tmp") || name.ends_with(".swp") {
+      continue;
+    }
+    let ft = entry.file_type().map_err(|e| e.to_string())?;
+    if ft.is_symlink() {
+      // Do not follow symlinks; avoids escaping transcripts root.
+      continue;
+    }
+    if ft.is_dir() {
+      scan_transcripts_recursive(&p, out)?;
+      continue;
+    }
+    if ft.is_file() && p.extension().is_some_and(|e| e == "md") {
       out.push(p);
     }
   }
-  out.sort();
-  Ok(out)
+  Ok(())
 }
 
 pub fn cmd_init(path: &str, cfg: &types::AppConfig) -> Result<(), String> {
@@ -146,8 +168,6 @@ model = "old-name"
 default_session_model = "new-name"
 tool_timeout_ms = 30000
 max_context_tokens = 131072
-abort_restart_server = true
-llama_container = "test-llama"
 burst_max_turns = 0
 tell_model_context_size = true
 what_to_tell_when_above_reminder_threshold = ", please compact!"

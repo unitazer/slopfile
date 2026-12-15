@@ -32,7 +32,7 @@ const PARK_AFTER_FAILURES: u32 = 5;
 #[derive(Parser)]
 #[command(
   name = "slopfile",
-  about = "file-as-UI coding agent daemon: streams llama-server responses into session .md files"
+  about = "file-as-UI coding agent daemon: streams model responses into session .md files"
 )]
 struct Cli {
   #[command(subcommand)]
@@ -45,6 +45,10 @@ enum Command {
   Init {
     path: String,
   },
+  /// Create a new session file (alias for init)
+  Create {
+    path: String,
+  },
   /// Arm and generate; same commands as the host `sf` CLI, for use inside the container
   Send {
     session: String,
@@ -55,9 +59,19 @@ enum Command {
   Stop {
     session: String,
   },
+  /// Abort and disarm (non-resumable until resume/send)
+  Kill {
+    session: String,
+  },
+  /// Arm/unpark an existing session
+  Resume {
+    session: String,
+  },
   Status {
     session: String,
   },
+  /// List sessions in transcripts directory
+  List,
 }
 
 fn acquire_daemon_lock(transcripts_dir: &str) -> std::fs::File {
@@ -152,6 +166,7 @@ async fn main() {
           "cannot scan {}: {e}; no session will be driven this sweep",
           app_cfg.transcripts_dir
         );
+        sleep(Duration::from_millis(app_cfg.sweep_interval_ms.max(50))).await;
         continue;
       }
     };
@@ -178,7 +193,7 @@ async fn main() {
         .retain(|p, _| live.contains(p.as_path()));
     }
     for path in files {
-      let name = control::session_name(&path);
+      let name = control::session_name(&path, &app_cfg.transcripts_dir);
       if control::snapshot(&name).delivered {
         continue;
       }
@@ -222,6 +237,9 @@ async fn main() {
       }
       let mut guard = busy.lock().await;
       if guard.contains(&path) {
+        continue;
+      }
+      if guard.len() >= app_cfg.max_concurrent_sessions.max(1) {
         continue;
       }
       if let Some(at) = throttled.lock().await.get(&path)
@@ -297,7 +315,7 @@ async fn main() {
 
 async fn dispatch(command: Command, cfg: &slopfile::types::AppConfig, addr: &str) {
   let (cmd, session, answers) = match command {
-    Command::Init { path } => match slopfile::cmd_init(&path, cfg) {
+    Command::Init { path } | Command::Create { path } => match slopfile::cmd_init(&path, cfg) {
       Ok(()) => return,
       Err(e) => {
         eprintln!("{e}");
@@ -307,7 +325,10 @@ async fn dispatch(command: Command, cfg: &slopfile::types::AppConfig, addr: &str
     Command::Send { session } => (Cmd::Send, session, vec![]),
     Command::Abort { session } => (Cmd::Abort, session, vec![]),
     Command::Stop { session } => (Cmd::Stop, session, vec![]),
+    Command::Kill { session } => (Cmd::Kill, session, vec![]),
+    Command::Resume { session } => (Cmd::Resume, session, vec![]),
     Command::Status { session } => (Cmd::Status, session, vec![]),
+    Command::List => (Cmd::List, String::new(), vec![]),
   };
   let req = Req {
     cmd,
@@ -316,9 +337,19 @@ async fn dispatch(command: Command, cfg: &slopfile::types::AppConfig, addr: &str
   };
   match control::send_command(addr, &req).await {
     Ok(resp) if resp.ok => {
-      if cmd == Cmd::Status
-        && let Some(status) = resp.status
-      {
+      if cmd == Cmd::Status {
+        if let Some(status) = resp.status {
+          println!("{status}");
+        }
+      } else if cmd == Cmd::List {
+        if resp.sessions.is_empty() {
+          println!("(no sessions)");
+        } else {
+          for st in &resp.sessions {
+            println!("{st}");
+          }
+        }
+      } else if let Some(status) = resp.status {
         println!("{status}");
       }
     }

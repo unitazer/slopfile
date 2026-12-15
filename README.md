@@ -20,7 +20,7 @@ i dont really know how it works, the actual implementation is a result
 of yelling at whatever was free on opencode at the time (dsv4 flash, then minimax m3.1)
 most of the code looks reasonable tho aside from the billion tests
 
-also a big note is that this is not intended to run outside of docker because there are no safety features at all, expect the llm to break everything
+also a big note is that this has basically no safety features at all, expect the llm to break everything
 
 all of the functionality related to llm self context editing is inspired by https://youtube.com/watch?v=aYGN4yDYDvk
 the claims made in the video might not work for this thing though, but i belive that its flexible enough to just be solved by prompting enough. see prompt.rs for the default system prompt. 
@@ -31,31 +31,43 @@ the context editing is indended to be done via the included skill/python tool, w
 that was an intentional decision so that people could implement their own parsers (by that i mean tell the model to figure it out on its own) 
 so that there is a bit more freedom to that i guess
 the default implementation is aint the best honestly but i dont have enough tokens to make it good lol
+
+notes (current behavior):
+- context files use a compact marker format (`@slop ...` / `@end`).
+- model tools include session management (`session` tool: list/create/kill/resume/status/send), API status (`llm_status`), and background shell jobs (`bash` with `background=true` plus `job` for list/status/output/kill).
+- scheduling is configurable: `session_scheduling = "sequential"` keeps the same session hot after a tool round (local KV-cache friendly), `round_robin` rotates sessions (cloud-friendly). `max_concurrent_sessions` and `max_concurrent_api_requests` cap concurrency.
 # running
 
-look at how `start.sh` does it
-there is also `./start.sh --no-llama` to only start the daemon
-it expects you to be in the docker group
-the daemon expects env variables something like this:
+look at how `start.sh` does it (starts the dockerized daemon via `docker/run.sh`; see `docker/run.sh` for direct compose control)
+it expects you to be in the docker group if using docker
+config is loaded from `SLOPFILE_CONFIG` (`shared/slopfile.toml` by default); env vars override config values, e.g.:
 ```
 SLOPFILE_CONFIG=shared/slopfile.toml
+SLOPFILE_PROVIDER=openrouter
 SLOPFILE_API_BASE=http://127.0.0.1:8080
 SLOPFILE_WORKDIR=/path/to/a/codebase
 SLOPFILE_TRANSCRIPTS=./transcripts
+SLOPFILE_SKILLS_DIR=./shared/skills
+SLOPFILE_BURST_MAX_TURNS=8
 ```
 but like you really should be using the docker script, this thing got no security at all so yea
 
 the daemon is innert until you send a request to it with the second binary `sf`
 `sf send` arms a session.
+session ids can be nested under the transcripts dir (e.g. `project/bugfix/1` -> `.../transcripts/project/bugfix/1.md`); traversal is rejected.
 the intended vision here is to have a terminal open to just send these next to your editor,
 or if you use the nvim plugin that start.sh includes, it gives you :Send :Stop etc as commands
 
 ```bash
-sf init <session>                # create a session file
-sf send <session>                # start generation
+sf init <session>                # create a session file (alias: create)
+sf list                          # list sessions in the transcripts dir
+sf send <session>                # start generation / arm session
+sf resume <session>              # arm/unpark an existing session
 sf stop <session>                # let the turn finish, then idle
 sf abort <session>               # stops immediately
+sf kill <session>                # abort + disarm (explicit resume/send needed later)
 sf status <session>              # one line of daemon state
+sf llm-status <session>          # LLM/API status (provider/model/endpoint; configured/effective context budget, not provider-reported true max; alias: api-status)
 sf question <session> <answers…> # answer a question from the question tool that the llm has by default
 sf tokens <session>              # token coumt
 ```
@@ -66,8 +78,8 @@ sf tokens <session>              # token coumt
 other stuff
 
 ```bash
-./start.sh                  # daemon + llama-server + open file in nvim with the plugin
-./start.sh --no-llama       # dont start llama-server docker image
+./start.sh                  # start dockerized slopfile (optional editor with SLOPFILE_OPEN_EDITOR=1)
+docker/run.sh up            # start dockerized slopfile directly
 docker/run.sh logs slopfile # logs
 docker/run.sh down          # stop 
 ```
@@ -112,9 +124,7 @@ headers = { Authorization = "Bearer ${OPENAI_API_KEY}" }
 base_url = "http://192.168.1.50:8080"
 ```
 
-A provider that is a llama-server wants `llama = true`, which turns back
-on the llama.cpp routes (`/models/load`, `/abort`, `/tokenize`) that hosted
-endpoints skip.
+A local llama-server can be used as a normal OpenAI-compatible endpoint (configure it as a provider `base_url`); slopfile does not use llama-private routes.
 
 # misc
 - there is a known issue of the clanker running out of max token output sometimes, not sure if thats something i can fix

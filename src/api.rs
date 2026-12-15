@@ -117,8 +117,8 @@ impl ApiError {
     let ApiError::NonOkStatus(code, body, _) = self else {
       return false;
     };
-    // 400 is what OpenAI-compatible endpoints use, 413 is the generic "too large", and several
-    // llama builds answer 500 for a context-size rejection. The status alone is not reliable
+    // 400 is what OpenAI-compatible endpoints use, 413 is the generic "too large", and some
+    // servers answer 500 for a context-size rejection. The status alone is not reliable
     // enough to rule the case out, so read the message and decide on that.
     if *code != 400 && *code != 413 && *code != 500 {
       return false;
@@ -292,11 +292,10 @@ impl LlamaClient {
   ) -> Result<Self, String> {
     let endpoint = cfg.endpoint(name, extra_headers)?;
     tracing::debug!(
-      "provider {:?} → {} ({} header(s), llama={})",
+      "provider {:?} → {} ({} header(s))",
       name,
       endpoint.base,
-      endpoint.headers.len(),
-      endpoint.llama
+      endpoint.headers.len()
     );
     Ok(Self::with_endpoint(endpoint, self.client.clone()))
   }
@@ -307,34 +306,6 @@ impl LlamaClient {
 
   pub(crate) fn request(&self, url: &str) -> reqwest::RequestBuilder {
     self.client.post(url).headers(self.headers.clone())
-  }
-
-  pub async fn ensure_model_loaded(&self, model: &str) {
-    // Preloading is llama.cpp's own convention. Any other endpoint has no such route, and asking
-    // costs a doomed round trip (and a warning) on every single turn.
-    if !self.endpoint.llama {
-      return;
-    }
-    let body = serde_json::json!({ "model": model });
-    let mut last_err = String::new();
-    for path in ["models/load", "v1/models/load"] {
-      let url = self.endpoint.raw_url(path);
-      tracing::debug!("sending request {body:#?} to {url}");
-      match self.request(&url).json(&body).send().await {
-        Ok(resp) => {
-          let status = resp.status();
-          tracing::debug!("response from {url}: status:{status:?}");
-          if status.is_success() {
-            return;
-          }
-          last_err = format!("{}: HTTP {}", url, status);
-        }
-        Err(e) => last_err = format!("{url}: {e}"),
-      }
-    }
-    tracing::warn!(
-      "ensure_model_loaded({model}) failed: {last_err}; continuing with whatever is loaded"
-    );
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -350,7 +321,7 @@ impl LlamaClient {
   ) -> Result<StreamResult, ApiError> {
     let body = serde_json::json!({
         "model": model,
-        "messages": sanitize_messages(messages, self.endpoint.llama),
+        "messages": sanitize_messages(messages),
         "stream": true,
         "max_tokens": max_new_tokens,
     });
@@ -360,9 +331,7 @@ impl LlamaClient {
         .map_err(|e| ApiError::Sse(SseError::Io(format!("tool serialization: {e}"))))?;
     }
     // Omitted for `Auto` so the server keeps its own default. Sent otherwise, in whichever shape
-    // the provider reads: llama-server forwards `reasoning_effort` to the chat template (and maps
-    // `none` to enable_thinking=false), OpenAI wants that name, and OpenRouter's unified
-    // interface is a `reasoning` object. A model can advertise one spelling and not the other.
+    // the provider reads.
     if let Some(effort) = thinking.wire_value() {
       match self.endpoint.reasoning_style {
         ReasoningStyle::Effort => body["reasoning_effort"] = serde_json::Value::from(effort),
@@ -371,12 +340,8 @@ impl LlamaClient {
         }
       }
     }
-    // OpenRouter reports usage unprompted; OpenAI only does so when asked. Without it the whole
-    // calibration in `tokens` has nothing to measure against and the turn stays uncounted. Scoped
-    // to non-llama so the local llama-server request goes out byte-identical to before.
-    if !self.endpoint.llama {
-      body["stream_options"] = serde_json::json!({ "include_usage": true });
-    }
+    // Ask for usage so token calibration has something to measure against.
+    body["stream_options"] = serde_json::json!({ "include_usage": true });
 
     let url = self.endpoint.url("chat/completions");
     tracing::debug!("sending request {body:#?} to {url}");
@@ -430,7 +395,6 @@ impl LlamaClient {
               // idle poll happens to fire.
               if !keep_going() {
                   result.aborted = true;
-                  self.cancel_generation().await;
                   break;
               }
               let chunk = chunk.map_err(ApiError::from)?;
@@ -447,7 +411,7 @@ impl LlamaClient {
                       result.content.push_str(text);
                       on_event(StreamEvent::Text(text.clone()));
                   }
-                  // llama.cpp calls it `reasoning_content`, OpenAI and OpenRouter call it
+                  // Some servers call it `reasoning_content`, OpenAI and OpenRouter call it
                   // `reasoning`. Same thing, so take whichever arrived.
                   if let Some(r) = d.reasoning_content.as_ref().or(d.reasoning.as_ref()) {
                       on_event(StreamEvent::Reasoning(r.clone()));
@@ -462,7 +426,6 @@ impl LlamaClient {
           _ = tokio::time::sleep(KEEP_GOING_INTERVAL) => {
               if !keep_going() {
                   result.aborted = true;
-                  self.cancel_generation().await;
                   break;
               }
           }
@@ -472,39 +435,12 @@ impl LlamaClient {
     result.tool_calls = acc.assemble();
     Ok(result)
   }
-
-  pub async fn cancel_generation(&self) {
-    // Dropping the response stream is the whole of abort on an OpenAI-compatible endpoint; only
-    // llama-server needs telling, because it keeps generating into a slot until asked not to.
-    if !self.endpoint.llama {
-      tracing::debug!(
-        "cancel_generation: dropping the stream for {}",
-        self.endpoint.base
-      );
-      return;
-    }
-    let url = self.endpoint.raw_url("abort");
-    tracing::debug!("sending request to {url}");
-    match self
-      .request(&url)
-      .timeout(std::time::Duration::from_millis(2000))
-      .send()
-      .await
-    {
-      Ok(resp) => tracing::debug!("response from {url}: status:{:?}", resp.status()),
-      Err(e) => tracing::warn!("cancel_generation: {url}: {e}"),
-    }
-  }
 }
 
-/// `keep_reasoning` is llama.cpp's convention; anything else rejects the field outright
-/// ("Unrecognized request argument supplied: reasoning_content"), so it is stripped there and
-/// kept here. Either way a reasoning-only assistant turn is folded into `content`, because a turn
-/// with neither content nor tool calls is not a turn.
-pub(crate) fn sanitize_messages(
-  messages: &[ChatMessage],
-  keep_reasoning: bool,
-) -> Vec<ChatMessage> {
+/// A reasoning-only assistant turn is folded into `content`, because a turn with neither content
+/// nor tool calls is not a turn. `reasoning_content` is stripped for generic OpenAI-compatible
+/// providers.
+pub(crate) fn sanitize_messages(messages: &[ChatMessage]) -> Vec<ChatMessage> {
   messages
     .iter()
     .filter(|m| match m.role {
@@ -530,9 +466,7 @@ pub(crate) fn sanitize_messages(
         m2.content = Some(r.to_string());
         m2.reasoning_content = None;
       }
-      if !keep_reasoning {
-        m2.reasoning_content = None;
-      }
+      m2.reasoning_content = None;
       m2
     })
     .collect()
@@ -810,7 +744,7 @@ mod tests {
     let mut reasoning_only = ChatMessage::assistant("");
     reasoning_only.content = None;
     reasoning_only.reasoning_content = Some("Let me think...".to_string());
-    let kept = sanitize_messages(&[reasoning_only], true);
+    let kept = sanitize_messages(&[reasoning_only]);
     assert_eq!(
       kept.len(),
       1,
@@ -826,7 +760,7 @@ mod tests {
     let mut empty_reasoning = ChatMessage::assistant("");
     empty_reasoning.content = None;
     empty_reasoning.reasoning_content = Some(String::new());
-    let dropped = sanitize_messages(&[empty_reasoning], true);
+    let dropped = sanitize_messages(&[empty_reasoning]);
     assert!(
       dropped.is_empty(),
       "empty reasoning string is still wire-invalid"
@@ -928,31 +862,6 @@ mod accumulator_robustness_tests {
     assert!(
       !err.is_terminal(),
       "a limit that lifts in five seconds must not park a session: {err}"
-    );
-  }
-
-  /// the only symptom is a warning -- which quietly switches off budget enforcement for good.
-  #[tokio::test]
-  async fn the_tokenizer_probe_sends_the_providers_headers() {
-    let (base, handle) = capture_request(r#"data: {"choices":[]}"#).await;
-    let endpoint = Endpoint {
-      base,
-      headers: [("Authorization".to_string(), "Bearer sk-secret".to_string())]
-        .into_iter()
-        .collect(),
-      llama: true,
-      reasoning_style: ReasoningStyle::Effort,
-    };
-    let client = LlamaClient::with_endpoint(endpoint.clone(), reqwest::Client::new());
-    let _ =
-      crate::tokens::request_token_count(&endpoint, &client, "m", &[ChatMessage::user("hi")]).await;
-
-    let head = handle.await.unwrap();
-    assert!(
-      head
-        .to_ascii_lowercase()
-        .contains("authorization: bearer sk-secret"),
-      "the probe must authenticate like every other route:\n{head}"
     );
   }
 
@@ -1097,7 +1006,6 @@ mod accumulator_robustness_tests {
       )]
       .into_iter()
       .collect(),
-      llama: false,
     }
   }
 
@@ -1174,7 +1082,7 @@ mod accumulator_robustness_tests {
   }
 
   /// OpenRouter reports usage unprompted but OpenAI does not, and the calibration has nothing to
-  /// measure against without it. The llama-server request must not change shape.
+  /// measure against without it.
   /// The whole chain for a turn that stopped because it spent its output allowance thinking: the
   /// usage block arrives on the last SSE chunk, and the diagnosis has to come out "reasoning",
   /// not "context", or the model is told to prune a transcript that was never the problem.
@@ -1266,7 +1174,7 @@ mod accumulator_robustness_tests {
     assert!(limited.is_terminal());
     assert!(!limited.is_context_overflow());
 
-    // Several llama builds answer 500 for a context-size rejection, and 413 is the generic
+    // Some servers answer 500 for a context-size rejection, and 413 is the generic
     // "too large", so the message decides rather than the status alone.
     for code in [500u16, 413] {
       assert!(
@@ -1309,16 +1217,13 @@ mod accumulator_robustness_tests {
   }
 
   #[tokio::test]
-  async fn usage_is_asked_for_on_hosted_endpoints_only() {
-    for (endpoint, wanted) in [
-      (hosted("http://x"), true),
-      (Endpoint::local("http://x"), false),
-    ] {
+  async fn usage_is_requested_for_openai_compatible_endpoints() {
+    for endpoint in [hosted("http://x"), Endpoint::local("http://x")] {
       let (_, body) = round_trip(endpoint, vec![ChatMessage::user("hi")]).await;
       assert_eq!(
-        body.get("stream_options").is_some(),
-        wanted,
-        "stream_options present={wanted}: {body}"
+        body.get("stream_options"),
+        Some(&serde_json::json!({"include_usage": true})),
+        "stream_options should request usage: {body}"
       );
     }
   }
@@ -1340,7 +1245,6 @@ mod accumulator_robustness_tests {
         )]
         .into_iter()
         .collect(),
-        llama: false,
       },
     );
     let client = dead_client()
@@ -1370,7 +1274,7 @@ mod accumulator_robustness_tests {
   }
 
   #[tokio::test]
-  async fn a_hosted_endpoint_rejects_reasoning_content_but_llama_server_wants_it() {
+  async fn reasoning_content_is_not_sent_to_generic_endpoints() {
     let (_, body) = round_trip(hosted("http://x"), vec![assistant_with_reasoning()]).await;
     assert!(
       body["messages"][0].get("reasoning_content").is_none(),
@@ -1382,9 +1286,9 @@ mod accumulator_robustness_tests {
       vec![assistant_with_reasoning()],
     )
     .await;
-    assert_eq!(
-      body["messages"][0]["reasoning_content"], "the thinking",
-      "llama.cpp reads its own field: {body}"
+    assert!(
+      body["messages"][0].get("reasoning_content").is_none(),
+      "generic local endpoint is treated as OpenAI-compatible: {body}"
     );
   }
 
@@ -1421,7 +1325,7 @@ mod accumulator_robustness_tests {
 
   #[tokio::test]
   async fn a_reasoning_stream_is_read_under_either_name() {
-    // llama.cpp says `reasoning_content`, OpenAI and OpenRouter say `reasoning`. Reading only one
+    // Some servers say `reasoning_content`, OpenAI and OpenRouter say `reasoning`. Reading only one
     // silently loses the thinking on the other.
     for (field, sse) in [
       (

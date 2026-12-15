@@ -5,15 +5,136 @@ use crate::session::{self, Session, ToolOutcome};
 use crate::stream::StreamWriter;
 use crate::tokens;
 use crate::transcript;
-use crate::types::{AppConfig, Confirmations, Endpoint, PromptSample};
+use crate::types::{AppConfig, Confirmations, PromptSample, SchedulingMode};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use tokio::sync::Mutex as AsyncMutex;
+use std::sync::{Arc, Mutex, OnceLock};
+use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore};
 use tracing::{info, warn};
 
-fn gen_lock() -> &'static AsyncMutex<()> {
-  static LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
-  LOCK.get_or_init(|| AsyncMutex::new(()))
+#[derive(Debug)]
+struct ApiGateState {
+  /// In sequential mode, the session that should get the next API turn after a tool round.
+  preferred: Option<String>,
+}
+
+pub(crate) struct ApiGate {
+  sem: Arc<Semaphore>,
+  mode: SchedulingMode,
+  state: Mutex<ApiGateState>,
+  notify: Notify,
+}
+
+impl ApiGate {
+  fn new(max_concurrent_api_requests: usize, mode: SchedulingMode) -> Self {
+    let permits = max_concurrent_api_requests.max(1);
+    Self {
+      sem: Arc::new(Semaphore::new(permits)),
+      mode,
+      state: Mutex::new(ApiGateState { preferred: None }),
+      notify: Notify::new(),
+    }
+  }
+
+  fn note_continuation(&self, session: &str) {
+    if self.mode != SchedulingMode::Sequential {
+      return;
+    }
+    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    // Do not steal affinity from another session that is already mid-continuation.
+    // Sequential mode keeps the current hot session going; first continuation wins.
+    if st.preferred.is_none() {
+      st.preferred = Some(session.to_string());
+    }
+    drop(st);
+    self.notify.notify_waiters();
+  }
+
+  fn clear_preferred(&self, session: &str) {
+    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    if st.preferred.as_deref() == Some(session) {
+      st.preferred = None;
+      drop(st);
+      self.notify.notify_waiters();
+    }
+  }
+
+  async fn acquire(&self, session: &str) -> OwnedSemaphorePermit {
+    loop {
+      // Sequential affinity: if another session is marked as continuation-preferred,
+      // let it take the next API turn first.
+      if self.mode == SchedulingMode::Sequential {
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let dominated = {
+          let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+          matches!(st.preferred.as_deref(), Some(p) if p != session)
+        };
+        if dominated {
+          notified.await;
+          continue;
+        }
+        // not dominated; drop notified without awaiting
+      }
+
+      let permit = self
+        .sem
+        .clone()
+        .acquire_owned()
+        .await
+        .expect("api semaphore closed");
+
+      // Re-check affinity after waiting on the semaphore so we don't overtake a
+      // just-marked preferred continuation.
+      if self.mode == SchedulingMode::Sequential {
+        let (dominated, consumed) = {
+          let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+          match st.preferred.as_deref() {
+            Some(p) if p != session => (true, false),
+            Some(p) if p == session => {
+              st.preferred = None;
+              (false, true)
+            }
+            _ => (false, false),
+          }
+        };
+        if consumed {
+          self.notify.notify_waiters();
+        }
+        if dominated {
+          drop(permit);
+          let notified = self.notify.notified();
+          tokio::pin!(notified);
+          notified.as_mut().enable();
+          let still_dominated = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            matches!(st.preferred.as_deref(), Some(p) if p != session)
+          };
+          if still_dominated {
+            notified.await;
+          }
+          continue;
+        }
+      }
+      return permit;
+    }
+  }
+}
+
+fn api_gate(cfg: &AppConfig) -> &'static ApiGate {
+  static GATE: OnceLock<ApiGate> = OnceLock::new();
+  GATE.get_or_init(|| ApiGate::new(cfg.max_concurrent_api_requests, cfg.session_scheduling))
+}
+
+pub(crate) fn api_gate_for_test(max: usize, mode: SchedulingMode) -> ApiGate {
+  ApiGate::new(max, mode)
+}
+
+struct ClearPreferredOnDrop<'a>(&'a ApiGate, &'a str);
+impl Drop for ClearPreferredOnDrop<'_> {
+  fn drop(&mut self) {
+    self.0.clear_preferred(self.1);
+  }
 }
 
 fn delivery_lock() -> &'static AsyncMutex<()> {
@@ -242,10 +363,13 @@ pub(crate) fn record_budget_failure(path: &Path, e: &str) -> Result<(), String> 
 /// `AppConfig::burst_max_turns` is still there for anyone who wants a ceiling -- it defaults to
 /// 0, meaning none -- and `sf abort` / `sf stop` remain the real control.
 pub async fn drive_file(path: &Path, cfg: &AppConfig, client: &LlamaClient) -> Result<(), String> {
-  let name = control::session_name(path);
+  let name = control::session_name(path, &cfg.transcripts_dir);
   let is_sub = flow::is_subagent_path(path);
   let mut turns = 0;
   let token_at_entry = control::update(&name, |s| s.arm_token());
+  let gate = api_gate(cfg);
+  let _affinity = ClearPreferredOnDrop(gate, &name);
+  let jobs = crate::tools::job_registry_for_session(path);
   loop {
     turns += 1;
 
@@ -268,7 +392,7 @@ pub async fn drive_file(path: &Path, cfg: &AppConfig, client: &LlamaClient) -> R
       let _ = transcript::save(path, &session);
       warn!("{path:?}: giving up after {turns} turns (noted in the transcript)");
       if is_sub {
-        deliver_subagent_result(path, SubagentReport::TurnCap).await?;
+        deliver_subagent_result(path, SubagentReport::TurnCap, &cfg.transcripts_dir).await?;
       }
       control::update(&name, |s| {
         s.running = false;
@@ -282,7 +406,7 @@ pub async fn drive_file(path: &Path, cfg: &AppConfig, client: &LlamaClient) -> R
       transcript::save(path, &session)?;
     }
 
-    let pending_subagents = unfinished_subagents(path, &session)?;
+    let pending_subagents = unfinished_subagents(path, &session, &cfg.transcripts_dir)?;
     if !pending_subagents.is_empty() {
       info!(
         "{path:?}: waiting on {} subagent(s)",
@@ -317,7 +441,8 @@ pub async fn drive_file(path: &Path, cfg: &AppConfig, client: &LlamaClient) -> R
           s.settle(token_at_entry);
         });
         if is_sub {
-          deliver_subagent_result(path, SubagentReport::FromTranscript).await?;
+          deliver_subagent_result(path, SubagentReport::FromTranscript, &cfg.transcripts_dir)
+            .await?;
         }
         return Ok(());
       }
@@ -336,7 +461,7 @@ pub async fn drive_file(path: &Path, cfg: &AppConfig, client: &LlamaClient) -> R
       Action::Generate => {}
     }
 
-    match run_generation_turn(path, session, cfg, client, &name).await? {
+    match run_generation_turn(path, session, cfg, client, &name, &jobs).await? {
       TurnOutcome::Done => {
         control::update(&name, |s| s.settle(token_at_entry));
         return Ok(());
@@ -351,6 +476,8 @@ pub async fn drive_file(path: &Path, cfg: &AppConfig, client: &LlamaClient) -> R
           });
           return Ok(());
         }
+        // Sequential mode: keep this session hot for the next API turn after tool execution.
+        gate.note_continuation(&name);
         continue;
       }
     }
@@ -393,6 +520,7 @@ async fn run_generation_turn(
   cfg: &AppConfig,
   client: &LlamaClient,
   name: &str,
+  jobs: &crate::tools::JobRegistry,
 ) -> Result<TurnOutcome, String> {
   let mut work = session.clone();
   if work.turn_in_progress() {
@@ -447,15 +575,13 @@ async fn run_generation_turn(
     &work,
     &messages,
     cfg,
-    client.endpoint(),
-    client,
+    &client.endpoint().base,
+    &model,
     &tokens::Counting {
       anchor,
       tools_chars,
     },
-  )
-  .await
-  {
+  ) {
     Ok(plan) => plan,
     Err(e) => {
       // This returns before `StreamWriter` exists, so the provider-failure path cannot record it.
@@ -475,8 +601,6 @@ async fn run_generation_turn(
 
   let max_tokens = tokens::output_allowance(tokens::context_budget(&work.config, cfg));
 
-  client.ensure_model_loaded(&model).await;
-
   let mut active = StreamWriter::new(path, work, cfg.dont_kill_my_ssd);
   info!(
     "→ {path:?}: generating (provider={}, model={model}, thinking={thinking}, messages={}, tokens={})",
@@ -487,7 +611,7 @@ async fn run_generation_turn(
   // The lock serializes the model, not the tools: holding it across a 30s bash would stall every
   // other session behind it.
   let result = {
-    let _gen = gen_lock().lock().await;
+    let _api = api_gate(cfg).acquire(name).await;
     control::update(name, |s| {
       s.running = true;
       s.phase = Phase::Generating;
@@ -525,7 +649,12 @@ async fn run_generation_turn(
         control::update(name, |s| s.blocked = true);
         warn!("{path:?}: {e}; parked until you send again");
         if flow::is_subagent_path(path) {
-          deliver_subagent_result(path, SubagentReport::ProviderRefusal(e.to_string())).await?;
+          deliver_subagent_result(
+            path,
+            SubagentReport::ProviderRefusal(e.to_string()),
+            &cfg.transcripts_dir,
+          )
+          .await?;
         }
         return Ok(TurnOutcome::Done);
       }
@@ -558,7 +687,7 @@ async fn run_generation_turn(
     streamed.close_turn();
     transcript::save(path, &streamed)?;
     control::update(name, |s| s.phase = Phase::Idle);
-    maybe_restart_llama(cfg, client.endpoint(), path).await;
+    info!("✗ {path:?}: aborted");
     return Ok(TurnOutcome::Done);
   }
 
@@ -628,7 +757,8 @@ async fn run_generation_turn(
       // `question` is not advertised to subagents, so reaching here means the model invented it.
       // Recording a default answer would put a decision in the report that nobody ever made.
       if flow::is_subagent_path(path) {
-        let mut outcomes = run_calls(&streamed, &result.tool_calls[..at], cfg, path).await?;
+        let mut outcomes =
+          run_calls_with_jobs(&streamed, &result.tool_calls[..at], cfg, path, jobs).await?;
         outcomes.push(ToolOutcome {
           id: question.id.clone(),
           name: "question".to_string(),
@@ -649,7 +779,7 @@ async fn run_generation_turn(
       // Calls that shared the message with the question still run; the question itself is recorded
       // as a result that says it is waiting, and any call left over gets an honest placeholder.
       let before = &result.tool_calls[..at];
-      let mut outcomes = run_calls(&streamed, before, cfg, path).await?;
+      let mut outcomes = run_calls_with_jobs(&streamed, before, cfg, path, jobs).await?;
       if tell_ctx {
         flow::annotate_context_size(&mut outcomes, ctx_tokens, cfg);
       }
@@ -658,7 +788,7 @@ async fn run_generation_turn(
       transcript::save(path, &streamed)?;
       return Ok(TurnOutcome::AwaitsNextTurn);
     }
-    let mut outcomes = run_calls(&streamed, &result.tool_calls, cfg, path).await?;
+    let mut outcomes = run_calls_with_jobs(&streamed, &result.tool_calls, cfg, path, jobs).await?;
     if tell_ctx {
       flow::annotate_context_size(&mut outcomes, ctx_tokens, cfg);
     }
@@ -681,10 +811,21 @@ pub(crate) async fn run_calls(
   cfg: &AppConfig,
   path: &Path,
 ) -> Result<Vec<session::ToolOutcome>, String> {
+  let jobs = crate::tools::job_registry_for_session(path);
+  run_calls_with_jobs(session, calls, cfg, path, &jobs).await
+}
+
+pub(crate) async fn run_calls_with_jobs(
+  session: &Session,
+  calls: &[crate::types::ToolCall],
+  cfg: &AppConfig,
+  path: &Path,
+  jobs: &crate::tools::JobRegistry,
+) -> Result<Vec<session::ToolOutcome>, String> {
   if calls.is_empty() {
     return Ok(Vec::new());
   }
-  flow::execute_tool_calls(calls, session, cfg, path).await
+  flow::execute_tool_calls_with_jobs(calls, session, cfg, path, jobs).await
 }
 
 pub(crate) fn settle_tool_round(
@@ -711,25 +852,6 @@ pub(crate) fn settle_tool_round(
       streamed.finish_round(calls, outcomes.to_owned());
       streamed
     }
-  }
-}
-
-async fn maybe_restart_llama(cfg: &AppConfig, endpoint: &Endpoint, path: &Path) {
-  // There is only one llama-server, and it is the one that was interrupted. A remote endpoint
-  // keeps serving the next request on its own, and its container is not ours to restart.
-  if !cfg.abort_restart_server || !endpoint.llama {
-    info!("✗ {path:?}: aborted");
-    return;
-  }
-  let container = cfg.llama_container.clone();
-  let res = tokio::task::spawn_blocking(move || {
-    crate::docker::restart_llama_server("/var/run/docker.sock", &container)
-  })
-  .await;
-  match res {
-    Ok(Ok(())) => info!("✗ {path:?}: aborted (llama-server restarted)"),
-    Ok(Err(e)) => warn!("{path:?}: aborted but couldn't restart llama-server: {e}"),
-    Err(e) => warn!("{path:?}: aborted, llama restart task failed: {e}"),
   }
 }
 
@@ -802,6 +924,7 @@ pub fn child_paths(parent: &Path) -> Result<Vec<PathBuf>, String> {
 pub(crate) fn unfinished_subagents(
   parent: &Path,
   parent_session: &Session,
+  transcripts_dir: &str,
 ) -> Result<Vec<PathBuf>, String> {
   Ok(
     child_paths(parent)?
@@ -817,7 +940,7 @@ pub(crate) fn unfinished_subagents(
         // only the file would wedge the parent forever if the model prunes the report turn, which
         // the context prompt explicitly invites it to do.
         !(flow::has_report(parent_session, &short)
-          || control::snapshot(&control::session_name(child)).delivered)
+          || control::snapshot(&control::session_name(child, transcripts_dir)).delivered)
       })
       .collect(),
   )
@@ -834,8 +957,9 @@ pub(crate) enum SubagentReport {
 pub(crate) async fn deliver_subagent_result(
   path: &Path,
   outcome: SubagentReport,
+  transcripts_dir: &str,
 ) -> Result<(), String> {
-  let name = control::session_name(path);
+  let name = control::session_name(path, transcripts_dir);
   if control::snapshot(&name).delivered {
     return Ok(());
   }
@@ -904,4 +1028,45 @@ pub(crate) async fn deliver_subagent_result(
   }
   info!("→ {:?}: report delivered to parent", path);
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use std::sync::Arc;
+  use std::time::Duration;
+
+  #[tokio::test]
+  async fn sequential_gate_prefers_continuation_session() {
+    let gate = Arc::new(api_gate_for_test(1, SchedulingMode::Sequential));
+    let p1 = gate.acquire("a").await; // a takes permit
+    gate.note_continuation("a");
+    // b tries to acquire while a has continuation preference; it should not overtake.
+    let gate_b = gate.clone();
+    let b = tokio::spawn(async move { gate_b.acquire("b").await });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+      !b.is_finished(),
+      "b should wait while a has sequential continuation affinity"
+    );
+    drop(p1); // release API permit; a can reacquire as continuation
+    let p1b = gate.acquire("a").await;
+    // a consumed its affinity; now b can proceed once a releases
+    drop(p1b);
+    let _pb = tokio::time::timeout(Duration::from_millis(200), b)
+      .await
+      .expect("b should eventually acquire")
+      .expect("join");
+  }
+
+  #[tokio::test]
+  async fn round_robin_gate_does_not_block_on_continuation_note() {
+    let gate = Arc::new(api_gate_for_test(1, SchedulingMode::RoundRobin));
+    let p1 = gate.acquire("a").await;
+    gate.note_continuation("a"); // no-op in round robin
+    drop(p1);
+    let _p2 = tokio::time::timeout(Duration::from_millis(200), gate.acquire("b"))
+      .await
+      .expect("round robin should not enforce sequential affinity");
+  }
 }

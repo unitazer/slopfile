@@ -5,7 +5,6 @@ use serde_json::json;
 use super::*;
 use crate::control::{self, Cmd, Req, SessionState};
 use crate::daemon::{Action, next_action, run_calls, settle_tool_round};
-use crate::docker::restart_llama_server;
 use crate::flow::{
   execute_tool_calls, has_report, questions_resolvable, resolve_questions, session_template,
   spawn_subagent, subagent_depth,
@@ -32,10 +31,11 @@ fn yolo_cfg() -> AppConfig {
     default_session_model: "qwen3.8-27b".into(),
     max_context_tokens: 8192,
     tool_timeout_ms: 30000,
-    abort_restart_server: false,
-    llama_container: "test-llama".into(),
     subagent_max_depth: 2,
     dont_kill_my_ssd: false,
+    max_concurrent_api_requests: 1,
+    max_concurrent_sessions: 4,
+    session_scheduling: crate::types::SchedulingMode::Sequential,
   }
 }
 
@@ -154,76 +154,6 @@ async fn tool_round(path: &Path, cfg: &AppConfig, calls: &[ToolCall]) -> Session
   let settled = settle_tool_round(session, calls, &mut outcomes, path);
   write_session(path, &settled);
   settled
-}
-
-#[test]
-fn docker_restart_speaks_the_docker_api_over_a_unix_socket() {
-  use std::io::{Read, Write};
-  use std::os::unix::net::UnixListener;
-
-  let dir = scratch("dockersock");
-  let sock = dir.join("docker.sock");
-  let listener = UnixListener::bind(&sock).unwrap();
-  let server = spawn(move || {
-    let (mut c, _) = listener.accept().unwrap();
-    let mut req = String::new();
-    let mut buf = [0u8; 4096];
-    loop {
-      match c.read(&mut buf) {
-        Ok(0) => break,
-        Ok(n) => {
-          req.push_str(&String::from_utf8_lossy(&buf[..n]));
-          if req.contains("\r\n\r\n") {
-            break;
-          }
-        }
-        Err(_) => break,
-      }
-    }
-    assert!(
-      req.starts_with("POST /containers/clanker-llama/restart HTTP/1.1\r\n"),
-      "request line must target the docker restart endpoint: {req}"
-    );
-    c.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
-      .unwrap();
-  });
-
-  assert!(
-    restart_llama_server(sock.to_str().unwrap(), "clanker-llama").is_ok(),
-    "204 -> ok"
-  );
-  server.join().unwrap();
-
-  let sock2 = dir.join("docker2.sock");
-  let listener2 = UnixListener::bind(&sock2).unwrap();
-  let path2 = sock2.clone();
-  let server2 = spawn(move || {
-    let (mut c, _) = listener2.accept().unwrap();
-    let mut req = String::new();
-    let mut buf = [0u8; 4096];
-    loop {
-      match c.read(&mut buf) {
-        Ok(0) => break,
-        Ok(n) => {
-          req.push_str(&String::from_utf8_lossy(&buf[..n]));
-          if req.contains("\r\n\r\n") {
-            break;
-          }
-        }
-        Err(_) => break,
-      }
-    }
-    assert!(req.starts_with("POST /containers/ghost/restart"));
-    c.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
-      .unwrap();
-  });
-  let err = restart_llama_server(path2.to_str().unwrap(), "ghost").unwrap_err();
-  assert!(
-    err.contains("404"),
-    "error must surface the status line: {err}"
-  );
-  server2.join().unwrap();
-  std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -359,7 +289,7 @@ fn stream_writer_closes_sections_and_keeps_the_file_valid() {
   let after = read_to_string(&path).unwrap();
   assert!(after.contains("hello world"), "{after}");
   assert!(after.contains("a thought"), "{after}");
-  assert!(after.contains("<!-- slopfile:text -->"), "{after}");
+  assert!(after.contains("@slop text"), "{after}");
   let parsed = load(&path);
   assert_eq!(parsed.section(), None, "sections closed: {after}");
   assert!(parsed.turn_in_progress(), "the turn is still open");
@@ -396,7 +326,7 @@ fn stream_writer_dont_kill_my_ssd_buffers_until_finish() {
   let after = read_to_string(&path).unwrap();
   assert!(after.contains("hello world"), "{after}");
   assert!(after.contains("a thought"), "{after}");
-  assert!(after.contains("<!-- slopfile:text -->"), "{after}");
+  assert!(after.contains("@slop text"), "{after}");
 }
 
 #[test]
@@ -532,11 +462,12 @@ fn session_template_has_default_header_and_prompt() {
   assert!(text.starts_with("```toml\n"), "{text}");
   assert!(text.contains("model = \"qwen3.8-27b\""), "{text}");
   assert!(text.contains(
-    "tools = [\"read\", \"write\", \"edit\", \"bash\", \"grep\", \"find\", \"ls\", \"question\", \"subagent\"]"
+    "tools = [\"read\", \"write\", \"edit\", \"bash\", \"job\", \"grep\", \"find\", \"ls\", \"question\", \"subagent\", \"session\", \"llm_status\"]"
   ));
-  assert!(text.contains("<!-- slopfile:begin -->"), "{text}");
-  assert!(text.contains("<!-- slopfile:system -->"), "{text}");
-  assert!(text.ends_with("<!-- slopfile:input -->\n"), "{text}");
+  assert!(text.contains("@slop begin\n"), "{text}");
+  assert!(text.contains("@slop system\n"), "{text}");
+  assert!(text.ends_with("@slop input\n"), "{text}");
+  assert!(!text.contains("<!-- slopfile:"), "{text}");
   assert!(!text.contains("# Session"), "{text}");
   assert!(text.contains("Current working directory: /tmp"), "{text}");
 
@@ -754,7 +685,8 @@ fn unfinished_subagents_block_the_parent() {
   std::fs::write(dir.join("wait-sub.sub-notes.md"), "unrelated\n").unwrap();
 
   let parent_session = load(&parent);
-  let waiting = crate::daemon::unfinished_subagents(&parent, &parent_session).unwrap();
+  let waiting =
+    crate::daemon::unfinished_subagents(&parent, &parent_session, dir.to_str().unwrap()).unwrap();
   assert_eq!(waiting.len(), 2, "{waiting:?}");
 
   let mut with_report = parent_session.clone();
@@ -765,7 +697,8 @@ fn unfinished_subagents_block_the_parent() {
     true
   ));
   assert!(has_report(&with_report, "01"));
-  let waiting = crate::daemon::unfinished_subagents(&parent, &with_report).unwrap();
+  let waiting =
+    crate::daemon::unfinished_subagents(&parent, &with_report, dir.to_str().unwrap()).unwrap();
   assert_eq!(
     waiting.len(),
     1,
@@ -793,9 +726,13 @@ async fn deliver_subagent_result_injects_once() {
   sub.close_turn();
   write_session(&child, &sub);
 
-  crate::daemon::deliver_subagent_result(&child, crate::daemon::SubagentReport::FromTranscript)
-    .await
-    .expect("deliver");
+  crate::daemon::deliver_subagent_result(
+    &child,
+    crate::daemon::SubagentReport::FromTranscript,
+    dir.to_str().unwrap(),
+  )
+  .await
+  .expect("deliver");
 
   let parent_text = read_to_string(&parent).unwrap();
   assert!(
@@ -819,9 +756,13 @@ async fn deliver_subagent_result_injects_once() {
       .contains("the full final report")
   );
 
-  crate::daemon::deliver_subagent_result(&child, crate::daemon::SubagentReport::FromTranscript)
-    .await
-    .expect("deliver again");
+  crate::daemon::deliver_subagent_result(
+    &child,
+    crate::daemon::SubagentReport::FromTranscript,
+    dir.to_str().unwrap(),
+  )
+  .await
+  .expect("deliver again");
   let once_more = read_to_string(&parent).unwrap();
   assert_eq!(
     once_more.matches("the full final report").count(),
@@ -829,7 +770,7 @@ async fn deliver_subagent_result_injects_once() {
     "no duplicate reports"
   );
   assert!(
-    crate::daemon::unfinished_subagents(&parent, &load(&parent))
+    crate::daemon::unfinished_subagents(&parent, &load(&parent), dir.to_str().unwrap())
       .unwrap()
       .is_empty(),
     "the parent is unblocked"
@@ -1232,7 +1173,7 @@ async fn answering_over_tcp_arms_the_session_so_the_model_continues() {
 #[test]
 fn content_after_the_fence_survives_every_render() {
   let preamble = "# my notes\n\n```toml\nmodel = \"m\"\n```\n\nkeep this line\n";
-  let file = format!("{preamble}<!-- slopfile:begin -->\n<!-- slopfile:input -->\n");
+  let file = format!("{preamble}@slop begin\n@slop input\n");
   let (session, _) = session::parse(&file);
   let once = session.render();
   assert!(once.contains("\n\nkeep this line\n"), "{once}");
@@ -1264,17 +1205,14 @@ fn a_delivery_failure_leaves_the_child_reportable_again() {
   write_session(&child, &sub);
 
   // The parent cannot be parsed, so the report cannot be delivered and must not be marked done.
-  std::fs::write(
-    &parent,
-    "```toml\nmodel = \"m\"\n```\n<!-- slopfile:begin -->\n<!-- /slopfile -->\n",
-  )
-  .unwrap();
+  std::fs::write(&parent, "```toml\nmodel = \"m\"\n```\n@slop begin\n@end\n").unwrap();
   let err = tokio::runtime::Builder::new_current_thread()
     .build()
     .unwrap()
     .block_on(crate::daemon::deliver_subagent_result(
       &child,
       crate::daemon::SubagentReport::FromTranscript,
+      dir.to_str().unwrap(),
     ));
   assert!(err.is_err(), "{err:?}");
   assert!(
@@ -1289,6 +1227,7 @@ fn a_delivery_failure_leaves_the_child_reportable_again() {
     .block_on(crate::daemon::deliver_subagent_result(
       &child,
       crate::daemon::SubagentReport::FromTranscript,
+      dir.to_str().unwrap(),
     ))
     .expect("retry delivers");
   assert!(control::snapshot("deliver-fail.sub-01").delivered);
@@ -1303,7 +1242,30 @@ fn every_session_name_normalizes_once() {
   assert_eq!(control::normalize("1").unwrap(), "1");
   assert_eq!(control::normalize("1.md").unwrap(), "1");
   assert_eq!(control::normalize(" 1.md ").unwrap(), "1");
-  for bad in ["", "  ", "../x", "a/b", "a\\b", ".hidden", ".."] {
+  // Nested folder ids are allowed (Slice F), but traversal/hidden/absolute-ish forms are not.
+  assert_eq!(
+    control::normalize("project/bugfix/1").unwrap(),
+    "project/bugfix/1"
+  );
+  assert_eq!(
+    control::normalize("project/bugfix/1.md").unwrap(),
+    "project/bugfix/1"
+  );
+  for bad in [
+    "",
+    "  ",
+    "../x",
+    "a\\b",
+    ".hidden",
+    "..",
+    "/abs",
+    "/etc/passwd",
+    "foo//bar",
+    "foo/../bar",
+    "foo/./bar",
+    "foo/.hidden/bar",
+    ".",
+  ] {
     assert!(control::normalize(bad).is_err(), "{bad:?} must be refused");
   }
   let cfg = yolo_cfg();
@@ -1312,9 +1274,209 @@ fn every_session_name_normalizes_once() {
     Path::new("/tmp").join("1.md")
   );
   assert_eq!(
-    control::session_name(Path::new("/tmp/draft-007.md")),
+    control::resolve_path(&cfg, "project/bugfix/1").unwrap(),
+    Path::new("/tmp").join("project/bugfix/1.md")
+  );
+  assert_eq!(
+    control::session_name(Path::new("/tmp/draft-007.md"), "/tmp"),
     "draft-007"
   );
+  assert_eq!(
+    control::session_name(Path::new("/tmp/project/bugfix/1.md"), "/tmp"),
+    "project/bugfix/1"
+  );
+}
+
+#[cfg(unix)]
+#[test]
+fn control_rejects_symlink_escape_inside_transcripts_root() {
+  use std::os::unix::fs::symlink;
+
+  let dir = scratch("symlink-escape");
+  let outside = scratch("symlink-escape-outside");
+  std::fs::write(outside.join("secret.md"), "TOP SECRET\n").unwrap();
+  symlink(outside.join("secret.md"), dir.join("leak.md")).unwrap();
+
+  let mut cfg = yolo_cfg();
+  cfg.transcripts_dir = dir.to_string_lossy().into_owned();
+
+  let err = control::resolve_path(&cfg, "leak").unwrap_err();
+  assert!(err.contains("no such task"), "{err}");
+
+  let nested_root = scratch("symlink-escape-nested");
+  let outside_dir = scratch("symlink-escape-outside-dir");
+  std::fs::create_dir_all(outside_dir.join("project")).unwrap();
+  std::fs::write(outside_dir.join("project").join("1.md"), "TOP SECRET\n").unwrap();
+  symlink(&outside_dir, nested_root.join("linkdir")).unwrap();
+  let mut cfg2 = yolo_cfg();
+  cfg2.transcripts_dir = nested_root.to_string_lossy().into_owned();
+  let err = control::resolve_path(&cfg2, "linkdir/project/1").unwrap_err();
+  assert!(err.contains("no such task"), "{err}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn control_commands_do_not_follow_symlinked_session_file() {
+  use std::os::unix::fs::symlink;
+
+  let dir = scratch("symlink-cmd");
+  let outside = scratch("symlink-cmd-outside");
+  let outside_file = outside.join("secret.md");
+  std::fs::write(&outside_file, "TOP SECRET\n").unwrap();
+  symlink(&outside_file, dir.join("leak.md")).unwrap();
+
+  let mut cfg = yolo_cfg();
+  cfg.transcripts_dir = dir.to_string_lossy().into_owned();
+  let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let addr = listener.local_addr().unwrap().to_string();
+  let served = cfg.clone();
+  tokio::spawn(async move {
+    let _ = control::serve_listener(listener, served).await;
+  });
+
+  let resp = control::send_command(
+    &addr,
+    &Req {
+      cmd: Cmd::Status,
+      session: "leak".into(),
+      answers: vec![],
+    },
+  )
+  .await
+  .unwrap();
+  assert!(!resp.ok, "status must not read through symlink: {resp:?}");
+  assert!(resp.error.as_deref().unwrap_or("").contains("no such task"));
+
+  let resp = control::send_command(
+    &addr,
+    &Req {
+      cmd: Cmd::Send,
+      session: "leak".into(),
+      answers: vec![],
+    },
+  )
+  .await
+  .unwrap();
+  assert!(!resp.ok, "send must not arm through symlink: {resp:?}");
+  assert_eq!(
+    std::fs::read_to_string(&outside_file).unwrap(),
+    "TOP SECRET\n"
+  );
+}
+
+#[cfg(unix)]
+#[test]
+fn create_session_refuses_symlink_target_and_parent() {
+  use std::os::unix::fs::symlink;
+
+  let dir = scratch("symlink-create");
+  let outside = scratch("symlink-create-outside");
+  let outside_file = outside.join("victim.md");
+  std::fs::write(&outside_file, "keep me\n").unwrap();
+  let link = dir.join("new.md");
+  symlink(&outside_file, &link).unwrap();
+
+  let mut cfg = yolo_cfg();
+  cfg.transcripts_dir = dir.to_string_lossy().into_owned();
+
+  let err = control::create_session_by_name(&cfg, "new").unwrap_err();
+  let msg = err.to_string();
+  assert!(
+    msg.contains("no such task") || msg.to_lowercase().contains("symlink"),
+    "{msg}"
+  );
+  assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "keep me\n");
+
+  // Symlinked parent directory must not be followed during create.
+  let dir2 = scratch("symlink-create-parent");
+  let outside_dir = scratch("symlink-create-parent-outside");
+  std::fs::create_dir_all(&outside_dir).unwrap();
+  symlink(&outside_dir, dir2.join("project")).unwrap();
+  let mut cfg2 = yolo_cfg();
+  cfg2.transcripts_dir = dir2.to_string_lossy().into_owned();
+  let err = control::create_session_by_name(&cfg2, "project/task").unwrap_err();
+  assert!(err.contains("no such task"), "{err}");
+  assert!(
+    !outside_dir.join("task.md").exists(),
+    "must not create outside root"
+  );
+}
+
+#[test]
+fn create_session_allows_fresh_transcripts_root() {
+  let base = scratch("fresh-root");
+  let root = base.join("nested/transcripts-root-does-not-exist");
+  assert!(!root.exists());
+
+  let mut cfg = yolo_cfg();
+  cfg.transcripts_dir = root.to_string_lossy().into_owned();
+
+  let path = control::create_session_by_name(&cfg, "foo").unwrap();
+  assert!(path.exists(), "session file should be created");
+  assert_eq!(path, root.join("foo.md"));
+  assert!(root.is_dir(), "transcripts root should be created");
+}
+
+#[test]
+fn create_session_allows_fresh_transcripts_root_nested_session() {
+  let base = scratch("fresh-root-nested");
+  let root = base.join("brand-new-root");
+  assert!(!root.exists());
+
+  let mut cfg = yolo_cfg();
+  cfg.transcripts_dir = root.to_string_lossy().into_owned();
+
+  let path = control::create_session_by_name(&cfg, "project/bugfix/1").unwrap();
+  assert!(path.exists(), "nested session file should be created");
+  assert_eq!(path, root.join("project/bugfix/1.md"));
+  assert!(root.is_dir(), "transcripts root should be created");
+}
+
+#[tokio::test]
+async fn control_rejects_oversized_request_without_unbounded_read() {
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+  let dir = scratch("oversized-control");
+  let mut cfg = yolo_cfg();
+  cfg.transcripts_dir = dir.to_string_lossy().into_owned();
+  let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let addr = listener.local_addr().unwrap().to_string();
+  let served = cfg.clone();
+  tokio::spawn(async move {
+    let _ = control::serve_listener(listener, served).await;
+  });
+
+  let mut stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
+  // Larger than MAX_REQUEST_BYTES (64 KiB) with no newline: server must cap read and reject.
+  let big = vec![b'a'; 64 * 1024 + 128];
+  stream.write_all(&big).await.unwrap();
+  stream.shutdown().await.unwrap();
+
+  let mut reply = Vec::new();
+  let _ = tokio::time::timeout(
+    std::time::Duration::from_secs(2),
+    stream.read_to_end(&mut reply),
+  )
+  .await
+  .expect("server must not hang");
+  let reply_s = String::from_utf8_lossy(&reply);
+  assert!(
+    reply_s.trim().is_empty() || !reply_s.contains("\"ok\":true"),
+    "oversized request must be rejected: {reply_s}"
+  );
+
+  // A normal request still works after rejection.
+  let ok = control::send_command(
+    &addr,
+    &Req {
+      cmd: Cmd::List,
+      session: String::new(),
+      answers: vec![],
+    },
+  )
+  .await
+  .unwrap();
+  assert!(ok.ok, "server should still serve valid requests: {ok:?}");
 }
 
 // ---- round-2 review regressions
@@ -1393,6 +1555,7 @@ async fn a_pruned_report_turn_does_not_wedge_the_parent() {
   crate::daemon::deliver_subagent_result(
     &child_path,
     crate::daemon::SubagentReport::FromTranscript,
+    dir.to_str().unwrap(),
   )
   .await
   .expect("deliver");
@@ -1401,7 +1564,7 @@ async fn a_pruned_report_turn_does_not_wedge_the_parent() {
   // The model prunes the turn that holds the report, which its prompt explicitly invites.
   write_session(&parent, &template(&yolo_cfg(), &[]));
   assert!(
-    crate::daemon::unfinished_subagents(&parent, &load(&parent))
+    crate::daemon::unfinished_subagents(&parent, &load(&parent), dir.to_str().unwrap())
       .unwrap()
       .is_empty(),
     "a delivered child stays delivered even if its report is pruned"
@@ -1428,9 +1591,14 @@ async fn concurrent_report_deliveries_do_not_overwrite_each_other() {
   let mut tasks = Vec::new();
   for path in children.iter() {
     let path = path.clone();
+    let dir = dir.clone();
     tasks.push(tokio::spawn(async move {
-      crate::daemon::deliver_subagent_result(&path, crate::daemon::SubagentReport::FromTranscript)
-        .await
+      crate::daemon::deliver_subagent_result(
+        &path,
+        crate::daemon::SubagentReport::FromTranscript,
+        dir.to_str().unwrap(),
+      )
+      .await
     }));
   }
   for task in tasks {
@@ -1460,7 +1628,7 @@ async fn concurrent_writes_leave_the_file_intact() {
       for _ in 0..50 {
         let text = std::fs::read_to_string(&path).expect("read");
         assert!(
-          text.contains("slopfile:system") || text.contains(&probe),
+          text.contains("@slop system") || text.contains(&probe),
           "a reader caught a torn file: {} bytes",
           text.len()
         );
@@ -1496,7 +1664,7 @@ async fn concurrent_writes_leave_the_file_intact() {
   // Concurrent read-modify-write keeps only the last writer's view; what must hold is that the
   // file on disk is always a complete, parseable session and no scratch file is left behind.
   let final_text = read_to_string(&path).unwrap();
-  assert!(final_text.contains("slopfile:system"), "{final_text}");
+  assert!(final_text.contains("@slop system"), "{final_text}");
   let (parsed, report) = crate::session::parse(&final_text);
   assert!(report.is_clean(), "{:?}", report.problems());
   assert!(
@@ -1594,11 +1762,11 @@ model = special-model
 ```
 
 keep me
-<!-- slopfile:begin -->
-<!-- slopfile:system -->
+@slop begin
+@slop system
 sys
-<!-- /slopfile -->
-<!-- slopfile:input -->
+@end
+@slop input
 ";
   let p = scratch("fence-prose").join("s.md");
   std::fs::write(&p, content).unwrap();
@@ -1628,11 +1796,7 @@ sys
 fn text_the_user_types_during_a_stream_is_not_clobbered() {
   use crate::stream::StreamWriter;
   let p = scratch("stream-clobber").join("s.md");
-  std::fs::write(
-    &p,
-    "<!-- slopfile:begin -->\n<!-- slopfile:system -->\nsys\n<!-- /slopfile -->\n<!-- slopfile:input -->\n",
-  )
-  .unwrap();
+  std::fs::write(&p, "@slop begin\n@slop system\nsys\n@end\n@slop input\n").unwrap();
   let s = transcript::load(&p).expect("parse");
   let mut w = StreamWriter::new(&p, s, false);
 
@@ -1640,7 +1804,7 @@ fn text_the_user_types_during_a_stream_is_not_clobbered() {
   w.finish_section();
 
   // The human types and saves while the answer is still streaming.
-  let typed = "<!-- slopfile:begin -->\n<!-- slopfile:system -->\nsys\n<!-- /slopfile -->\n<!-- slopfile:turn -->\n<!-- slopfile:user -->\nq\n<!-- /slopfile -->\n<!-- slopfile:assistant -->\n<!-- slopfile:text -->\nhello\n<!-- /slopfile -->\n<!-- /slopfile -->\n<!-- slopfile:input -->\nPLEASE ALSO REWRITE THE PARSER\n";
+  let typed = "@slop begin\n@slop system\nsys\n@end\n@slop turn\n@slop user\nq\n@end\n@slop assistant\n@slop text\nhello\n@end\n@end\n@slop input\nPLEASE ALSO REWRITE THE PARSER\n";
   std::fs::write(&p, typed).unwrap();
 
   w.handle(&crate::types::StreamEvent::Text(" world".into()));
@@ -1754,25 +1918,25 @@ fn a_control_request_is_bounded() {
 fn a_session_read_back_with_an_unanswered_call_still_builds_a_valid_request() {
   // Exactly what a model pruning its own transcript produces: two announced calls, one result.
   let raw = "\
-<!-- slopfile:begin -->
-<!-- slopfile:system -->
+@slop begin
+@slop system
 sys
-<!-- /slopfile -->
-<!-- slopfile:turn -->
-<!-- slopfile:user -->
+@end
+@slop turn
+@slop user
 q
-<!-- /slopfile -->
-<!-- slopfile:assistant -->
-<!-- slopfile:call {\"id\":\"c1\",\"name\":\"bash\",\"arguments\":\"{}\"} -->
-<!-- /slopfile -->
-<!-- slopfile:call {\"id\":\"c2\",\"name\":\"read\",\"arguments\":\"{}\"} -->
-<!-- /slopfile -->
-<!-- /slopfile -->
-<!-- slopfile:result {\"id\":\"c1\",\"name\":\"bash\",\"ok\":true,\"ms\":1} -->
+@end
+@slop assistant
+@slop call {\"id\":\"c1\",\"name\":\"bash\",\"arguments\":\"{}\"}
+@end
+@slop call {\"id\":\"c2\",\"name\":\"read\",\"arguments\":\"{}\"}
+@end
+@end
+@slop result {\"id\":\"c1\",\"name\":\"bash\",\"ok\":true,\"ms\":1}
 out
-<!-- /slopfile -->
-<!-- /slopfile -->
-<!-- slopfile:input -->
+@end
+@end
+@slop input
 ";
   let p = scratch("unpaired").join("s.md");
   std::fs::write(&p, raw).unwrap();
@@ -1912,9 +2076,10 @@ fn a_freshly_created_transcript_explains_itself_and_survives_a_round_trip() {
     text,
     "the managed block did not survive parse->render"
   );
+  assert!(s.system.contains("@slop NAME"), "markers came back escaped");
   assert!(
-    s.system.contains("<!-- slopfile:NAME -->"),
-    "markers came back escaped"
+    !s.system.contains("<!-- slopfile:"),
+    "old marker syntax should not be taught"
   );
 }
 
@@ -2161,8 +2326,8 @@ fn a_provider_refusal_is_recorded_in_the_transcript_itself() {
     text.contains("Rate limit exceeded: free-models-per-day"),
     "the provider's own sentence, not a status code: {text}"
   );
-  // Written as a comment region, so it never reads as the model having said it.
-  assert!(text.contains("<!-- slopfile:note"), "{text}");
+  // Written as a note region, so it never reads as the model having said it.
+  assert!(text.contains("@slop note"), "{text}");
 
   // Sending again against the same dead endpoint must not bury the file it is explaining.
   for _ in 0..3 {
@@ -2764,7 +2929,6 @@ fn a_misspelled_provider_is_reported_in_the_transcript() {
     crate::types::Provider {
       base_url: "https://openrouter.ai/api".into(),
       headers: Default::default(),
-      llama: false,
       reasoning_style: Default::default(),
     },
   );
@@ -2925,23 +3089,23 @@ fn a_role_the_model_invents_is_kept_and_handed_back() {
 ```toml
 model = \"qwen3.8-27b\"
 ```
-<!-- slopfile:begin -->
-<!-- slopfile:system -->
+@slop begin
+@slop system
 sys
-<!-- /slopfile -->
-<!-- slopfile:turn -->
-<!-- slopfile:user -->
+@end
+@slop turn
+@slop user
 source the mods
-<!-- /slopfile -->
-<!-- slopfile:notes -->
+@end
+@slop notes
 7 repos verified. Search running in background.
-<!-- /slopfile -->
-<!-- slopfile:assistant -->
-<!-- slopfile:scratchpad -->
+@end
+@slop assistant
+@slop scratchpad
 next: clone with --depth 1
-<!-- /slopfile -->
-<!-- /slopfile -->
-<!-- slopfile:input -->
+@end
+@end
+@slop input
 ";
   let p = scratch("custom-role").join("s.md");
   std::fs::write(&p, raw).unwrap();
@@ -2955,13 +3119,11 @@ next: clone with --depth 1
   // default `thinking`, which is expected and unrelated).
   let again = s.render();
   assert!(
-    again.contains(
-      "<!-- slopfile:notes -->\n7 repos verified. Search running in background.\n<!-- /slopfile -->"
-    ),
+    again.contains("@slop notes\n7 repos verified. Search running in background.\n@end"),
     "{again}"
   );
   assert!(
-    again.contains("<!-- slopfile:scratchpad -->\nnext: clone with --depth 1\n<!-- /slopfile -->"),
+    again.contains("@slop scratchpad\nnext: clone with --depth 1\n@end"),
     "{again}"
   );
   let (reparsed, report) = session::parse(&again);
@@ -2985,16 +3147,16 @@ fn a_misplaced_builtin_says_where_it_goes() {
 ```toml
 model = \"qwen3.8-27b\"
 ```
-<!-- slopfile:begin -->
-<!-- slopfile:system -->
+@slop begin
+@slop system
 sys
-<!-- /slopfile -->
-<!-- slopfile:turn -->
-<!-- slopfile:text -->
+@end
+@slop turn
+@slop text
 a reply, but not inside an assistant
-<!-- /slopfile -->
-<!-- /slopfile -->
-<!-- slopfile:input -->
+@end
+@end
+@slop input
 ";
   let p = scratch("misplaced").join("s.md");
   std::fs::write(&p, raw).unwrap();
@@ -3020,11 +3182,11 @@ fn a_fence_that_is_valid_toml_but_names_an_unknown_value_is_not_rewritten() {
 model = \"special-model\"
 thinking = \"meduim\"
 ```
-<!-- slopfile:begin -->
-<!-- slopfile:system -->
+@slop begin
+@slop system
 sys
-<!-- /slopfile -->
-<!-- slopfile:input -->
+@end
+@slop input
 ";
   let p = scratch("fence-bad-value").join("s.md");
   std::fs::write(&p, content).unwrap();
@@ -3038,4 +3200,70 @@ sys
     out.contains("model = \"special-model\""),
     "the other settings were lost:\n{out}"
   );
+}
+
+#[test]
+fn slice_f_nested_session_ids_scan_and_resolve_safely() {
+  let dir = std::env::temp_dir().join(format!("slopfile-slice-f-{}", std::process::id()));
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(dir.join("project/bugfix")).unwrap();
+  std::fs::create_dir_all(dir.join(".hidden")).unwrap();
+  std::fs::create_dir_all(dir.join("project/.git")).unwrap();
+  std::fs::write(dir.join("root.md"), "x").unwrap();
+  std::fs::write(dir.join("project/bugfix/1.md"), "x").unwrap();
+  std::fs::write(dir.join("project/bugfix/2.md"), "x").unwrap();
+  std::fs::write(dir.join(".hidden/nope.md"), "x").unwrap();
+  std::fs::write(dir.join("project/.git/nope.md"), "x").unwrap();
+  std::fs::write(dir.join("project/bugfix/note.txt"), "x").unwrap();
+
+  let mut got = crate::scan_transcripts(dir.to_str().unwrap()).unwrap();
+  got.sort();
+  let expect = vec![
+    dir.join("project/bugfix/1.md"),
+    dir.join("project/bugfix/2.md"),
+    dir.join("root.md"),
+  ];
+  assert_eq!(got, expect);
+
+  let mut cfg = yolo_cfg();
+  cfg.transcripts_dir = dir.to_string_lossy().into_owned();
+
+  assert_eq!(
+    control::resolve_path(&cfg, "project/bugfix/1").unwrap(),
+    dir.join("project/bugfix/1.md")
+  );
+  assert_eq!(
+    control::resolve_path(&cfg, "root").unwrap(),
+    dir.join("root.md")
+  );
+  // Backward compat bare name with .md
+  assert_eq!(
+    control::resolve_path(&cfg, "root.md").unwrap(),
+    dir.join("root.md")
+  );
+
+  for bad in [
+    "../x",
+    "../../etc/passwd",
+    "/abs/path",
+    "foo/../bar",
+    "foo//bar",
+    "foo/./bar",
+    ".hidden/nope",
+    "project/.git/nope",
+    "foo\\bar",
+    "project/bugfix/1.sub-01",
+  ] {
+    assert!(
+      control::resolve_path(&cfg, bad).is_err(),
+      "{bad:?} must be rejected"
+    );
+  }
+
+  assert_eq!(
+    control::session_name(&dir.join("project/bugfix/1.md"), &cfg.transcripts_dir),
+    "project/bugfix/1"
+  );
+
+  let _ = std::fs::remove_dir_all(&dir);
 }

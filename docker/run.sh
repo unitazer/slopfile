@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd "$(dirname "$0")"
-REPO="$(cd .. && pwd)"
+
+cd "$(dirname "$0")/.."
 
 if docker compose version >/dev/null 2>&1; then
   compose() { docker compose "$@"; }
@@ -12,54 +12,44 @@ else
   exit 1
 fi
 
-case "${1:-}" in
-  up)
-    shift
+cmd="${1:-up}"
+shift || true
+
+case "$cmd" in
+  build|up|shell)
     export DOCKER_GID=$(stat -c '%g' /var/run/docker.sock 2>/dev/null || echo 998)
-    compose up -d "$@"
+    ;;&
+  up)
+    compose up -d --remove-orphans "$@"
     ;;
   logs)
-    shift
-    compose logs -f "${1:-llama-server}"
-    ;;
-  shell)
-    shift
-    compose exec slopfile /bin/bash "$@"
+    compose logs -f "${1:-slopfile}"
     ;;
   down)
-    shift
-    compose down "$@"
+    compose down
+    ;;
+  build)
+    compose build "$@"
+    ;;
+  shell)
+    compose exec slopfile "${@:-bash}"
+    ;;
+  send|abort|stop|status|list|init|create|kill|resume|question|tokens|llm-status|api-status)
+    compose exec slopfile /usr/local/bin/sf "$cmd" "$@"
     ;;
   deploy)
-    shift
-    no_deps=""
-    if [ "${1:-}" = "--no-deps" ]; then
-      no_deps="--no-deps"
+    export SLOPFILE_DOCKERFILE=docker/Dockerfile.slopfile.prebuilt
+    # `rebuild` means "fresh build" -- no stale `COPY target/debug/...` layer.
+    if [ "${1:-}" = "rebuild" ]; then
       shift
-    fi
-    echo "building slopfile (release, in rust:1-slim)…"
-    bin="$(mktemp)"
-    trap 'rm -f "$bin"' EXIT
-    docker run --rm \
-      -v "$REPO":/src:ro \
-      -v slopfile-cargo-registry:/usr/local/cargo/registry \
-      -v slopfile-cargo-target:/target \
-      -e CARGO_TARGET_DIR=/target \
-      -w /src \
-      rust:1-slim \
-      sh -c 'cargo build --release --locked && cat /target/release/slopfile' > "$bin"
-    chmod 755 "$bin"
-    if [ -n "$no_deps" ]; then
-      compose up -d --no-deps slopfile
+      compose build --no-cache "$@"
     else
-      compose up -d slopfile
+      compose build "$@"
     fi
-    compose cp "$bin" slopfile:/usr/local/bin/slopfile
-    compose restart slopfile
-    echo "deployed slopfile; container restarted"
+    compose up -d --remove-orphans --no-build
     ;;
   *)
-    echo "usage: $0 {up|logs [svc]|shell|down|deploy [--no-deps]}" >&2
+    echo "usage: $0 {build|up|down|logs|shell|send|stop|abort|kill|resume|status|list|init|create|question|tokens|llm-status|api-status|deploy [rebuild]}"
     exit 1
     ;;
 esac

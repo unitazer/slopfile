@@ -1,79 +1,31 @@
 services:
-  llama-server:
-    # or :server-cuda
-    image: ghcr.io/ggml-org/llama.cpp:server-cuda
-    container_name: clanker-llama
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: cdi
-              device_ids:
-                - nvidia.com/gpu=all
-              capabilities: [all]
-
-    ulimits:
-      memlock: -1
-    volumes:
-      - ../shared/models:/models:ro
-      - ../shared/llama-cache:/cache
-    command: [
-      "--models-preset", "${LLAMA_PRESETS:-/models/presets.ini}",
-      "--models-max", "2",
-      #"--mlock",
-      #"--no-mmap",
-      "--host", "0.0.0.0",
-      "--port", "8080",
-      "--slot-save-path", "/cache",
-      "--cache-ram", "0",
-      "--no-cache-idle-slots",
-    ]
-    ports:
-      - "8080:8080"
-    healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health >/dev/null 2>&1 || wget -qO- http://127.0.0.1:8080/health >/dev/null"]
-      interval: 15s
-      timeout: 3s
-      retries: 12
-      start_period: 60s
-    restart: unless-stopped
-
   slopfile:
     build:
       context: ..
       dockerfile: ${SLOPFILE_DOCKERFILE:-docker/Dockerfile.slopfile}
-    container_name: clanker-slopfile
-    user: "1000:1000"
-    group_add:
-      - "${DOCKER_GID:-998}"
-    # Linux containers get no `host.docker.internal` by default; this maps it to the bridge
-    # gateway so host-run services (strata on :18090) are reachable. The service on the host
-    # must be bound to 0.0.0.0, not 127.0.0.1 -- a loopback listener never sees docker0 traffic.
+    image: slopfile:latest
+    container_name: slopfile
+    user: "1000:${DOCKER_GID:-1000}"
+    init: true
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
-      - ../workspace:/workspace
+      - ..:/app
       - ../shared:/shared
-      - /var/run/docker.sock:/var/run/docker.sock
-    depends_on:
-      llama-server:
-        condition: service_healthy
+      - ../workspace:/workspace
+      - /tmp/opencode:/tmp/opencode
     environment:
-      SLOPFILE_CONFIG: ${SLOPFILE_CONFIG:-/shared/slopfile.toml}
-      SLOPFILE_API_BASE: http://llama-server:8080
+      SLOPFILE_CONFIG: /shared/slopfile.toml
       SLOPFILE_TRANSCRIPTS: /shared/transcripts
       SLOPFILE_SKILLS_DIR: /shared/skills
       SLOPFILE_WORKDIR: /workspace
-      SF_ADDR: 0.0.0.0:8787
-      RUST_LOG: slopfile=debug
+      SLOPFILE_ADDR: 0.0.0.0:8787
+      SLOPFILE_PROVIDER: ${SLOPFILE_PROVIDER:-}
+      SLOPFILE_API_BASE: ${SLOPFILE_API_BASE:-http://host.docker.internal:8080}
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
-      # `${...:?}` makes a missing key an error at `docker compose up` rather than an empty
-      # string in the container, which would otherwise reach the model host as
-      # `Authorization: Bearer ` and come back as a 401 that looks like a wrong key.
-      #
-      # The lazier alternative needs no compose change at all: put the header in the session
-      # transcript's ```toml fence instead. Transcripts are gitignored and are not part of any
-      # request -- though the model can read its own file, so that is convenience, not secrecy.
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      RUST_LOG: ${RUST_LOG:-slopfile=info,warn}
     ports:
       - "127.0.0.1:8787:8787"
-    restart: unless-stopped
+    working_dir: /app
+    command: ["/usr/local/bin/slopfile"]

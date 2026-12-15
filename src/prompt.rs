@@ -42,7 +42,8 @@ You act by calling tools. Your text replies and tool calls are relayed to the us
 - Prefer grep/find/ls tools over bash for file exploration
 - Use read to examine files before editing. Use this tool instead of cat or sed.
 - Use edit for precise changes (old text must match exactly)
-- Use write only for new files or complete rewrites",
+- Use write only for new files or complete rewrites
+- For long-running commands, use `bash` with `background=true` and poll with the `job` tool (status/output/kill)",
   );
 
   out.push_str(
@@ -228,18 +229,18 @@ region in one call. Use the `session-edit` skill if available, or write your own
 Whatever is left in the file is what you get on the next call, so prune before the context fills up: \
 delete dead tool output, compress finished turns, or remove whole turns.
 
-Regions: `<!-- slopfile:NAME -->` opens one, `<!-- /slopfile -->` closes it. The body between them is \
-copied verbatim. Keep the ```toml fence and the `system` region; drop or rewrite anything else. A \
-turn is finished when its `turn` region is closed.
+Regions: `@slop NAME` opens one (optionally `@slop NAME <json-payload>`), `@end` closes it. The body \
+between them is copied verbatim. Keep the ```toml fence and the `system` region; drop or rewrite \
+anything else. A turn is finished when its `turn` region is closed.
 
 Grammar: top level takes `system`, `turn`, `input`. A `turn` takes `user`, `note`, `assistant`. An \
 `assistant` takes `reasoning`, `text`, `call`. Any other name inside a `turn` or `assistant` is kept \
 as a custom role and returned under that name, so you can add a `scratchpad` or `ledger`. `text` \
 belongs inside an `assistant`, not directly in a `turn`.
 
-If your text must contain a marker, escape it: `<!--slopfile:ESC[<<!-- /slopfile -->]-->` keeps a \
-literal close marker inside a body. An edit that would make the file unparseable is refused, and the \
-tool result says why.",
+If a line of your text would be parsed as a marker (`@slop ...` or `@end`), escape that token by \
+wrapping it as `@esc[` + token + `]@esc` (for example `@esc[` then `@end` then `]@esc`). An edit \
+that would make the file unparseable is refused, and the tool result says why.",
     path = path.display(),
   )
 }
@@ -256,8 +257,13 @@ mod tests {
       "{p}"
     );
     assert!(p.contains("prune before the context fills up"), "{p}");
-    assert!(p.contains("<!-- /slopfile -->"), "{p}");
-    assert!(p.contains("<!--slopfile:ESC["), "{p}");
+    assert!(p.contains("@slop "), "{p}");
+    assert!(p.contains("@end"), "{p}");
+    assert!(p.contains("@esc["), "{p}");
+    assert!(
+      !p.contains("<!-- slopfile:"),
+      "must not instruct old markers: {p}"
+    );
     assert!(p.contains("is refused"), "{p}");
   }
 

@@ -22,16 +22,18 @@ pub const RESERVED: &[&str] = &[
   SYSTEM, TURN, USER, NOTE, ASSISTANT, REASONING, TEXT, CALL, RESULT, QUESTION, INPUT,
 ];
 
-const TOKEN_OPEN: &str = "<!-- slopfile:";
-const TOKEN_CLOSE: &str = "<!-- /slopfile -->";
-const ESC_OPEN: &str = "<!--slopfile:ESC[";
-const ESC_CLOSE: &str = "<!--/slopfile:ESC-->";
-
-/// Both wrapper delimiters start with `<`, so escaping `<` alone is enough to make it impossible for
-/// a body — even one that assembles a marker across two copied runs — to produce structure.
-pub const ESC_TOKENS: &[&str] = &["<"];
-
 pub const AWAITING_ANSWER: &str = "(awaiting the user's answer)";
+
+// Compact format: `@slop NAME [payload]` ... `@end`.
+const TOKEN_OPEN: &str = "@slop ";
+const TOKEN_CLOSE: &str = "@end";
+
+// Escape wrapper for marker tokens that must not be parsed as structure.
+pub const ESC_OPEN: &str = "@esc[";
+pub const ESC_CLOSE: &str = "]@esc";
+
+/// Tokens that must never appear raw inside a body: they would be parsed as structure.
+pub const ESC_TOKENS: &[&str] = &["@slop", "@end"];
 
 const LEAF_REGIONS: &[&str] = &[
   SYSTEM, USER, NOTE, REASONING, TEXT, CALL, RESULT, QUESTION, INPUT,
@@ -39,31 +41,69 @@ const LEAF_REGIONS: &[&str] = &[
 const CONTAINER_REGIONS: &[&str] = &[TURN, ASSISTANT];
 
 pub fn escape(body: &str) -> String {
+  if body.is_empty() {
+    return String::new();
+  }
+  let mut out = String::with_capacity(body.len() + 16);
+  let mut at_line_start = true;
   let bytes = body.as_bytes();
-  let mut out = String::with_capacity(body.len());
-  let mut copied = 0usize;
   let mut ix = 0usize;
   while ix < bytes.len() {
-    let Some(token) = token_at(bytes, ix) else {
-      ix += 1;
-      continue;
+    // Copy non-marker bytes, tracking line starts.
+    if at_line_start {
+      // Skip leading whitespace for detection but preserve it. Must match the parser's
+      // Unicode-aware trim() so any line the parser would treat as a marker is escaped.
+      let ws_end = body[ix..]
+        .find(|c: char| !c.is_whitespace() || c == '\n')
+        .map(|n| ix + n)
+        .unwrap_or(bytes.len());
+      if ws_end > ix {
+        out.push_str(&body[ix..ws_end]);
+        ix = ws_end;
+        if ix >= bytes.len() {
+          break;
+        }
+      }
+      if let Some((token, len)) = marker_token_at(&body[ix..]) {
+        out.push_str(ESC_OPEN);
+        out.push_str(token);
+        out.push_str(ESC_CLOSE);
+        ix += len;
+        at_line_start = false;
+        continue;
+      }
+      at_line_start = false;
+    }
+
+    let Some(rel) = body[ix..].find('\n') else {
+      out.push_str(&body[ix..]);
+      break;
     };
-    out.push_str(&body[copied..ix]);
-    out.push_str(ESC_OPEN);
-    out.push_str(token);
-    out.push_str(ESC_CLOSE);
-    ix += token.len();
-    copied = ix;
+    let end = ix + rel + 1;
+    out.push_str(&body[ix..end]);
+    ix = end;
+    at_line_start = true;
   }
-  out.push_str(&body[copied..]);
   out
 }
 
-fn token_at(bytes: &[u8], ix: usize) -> Option<&'static str> {
-  match bytes[ix] {
-    b'<' => ESC_TOKENS.first().copied(),
-    _ => None,
+fn marker_token_at(s: &str) -> Option<(&'static str, usize)> {
+  if s.starts_with("@slop ") || s == "@slop" || s.starts_with("@slop\n") || s.starts_with("@slop\r")
+  {
+    return Some(("@slop", "@slop".len()));
   }
+  if s.starts_with("@end") {
+    let after = &s["@end".len()..];
+    let line_tail = after
+      .split('\n')
+      .next()
+      .unwrap_or(after)
+      .trim_end_matches('\r');
+    if line_tail.trim().is_empty() {
+      return Some(("@end", "@end".len()));
+    }
+  }
+  None
 }
 
 pub fn unescape(text: &str) -> String {
@@ -74,13 +114,22 @@ pub fn unescape(text: &str) -> String {
     let inner = &rest[ix + ESC_OPEN.len()..];
     match inner.find(ESC_CLOSE) {
       Some(end) => {
-        out.push_str(&inner[..end]);
-        rest = &inner[end + ESC_CLOSE.len()..];
+        let token = &inner[..end];
+        // Only unwrap known escape payloads; leave literal wrapper-like text alone.
+        if ESC_TOKENS.contains(&token) {
+          out.push_str(token);
+          rest = &inner[end + ESC_CLOSE.len()..];
+        } else {
+          // Not a real escape wrapper; keep scanning past the opener.
+          out.push_str(ESC_OPEN);
+          rest = inner;
+        }
       }
       None => {
         out.push_str(ESC_OPEN);
         out.push_str(inner);
         rest = "";
+        break;
       }
     }
   }
@@ -90,10 +139,11 @@ pub fn unescape(text: &str) -> String {
 
 fn open_marker(line: &str) -> Option<(&str, &str)> {
   let t = line.trim();
-  let inner = t.strip_prefix(TOKEN_OPEN)?.strip_suffix("-->")?;
-  match inner.find(char::is_whitespace) {
-    Some(ix) => Some((&inner[..ix], inner[ix..].trim())),
-    None => Some((inner, "")),
+  let rest = t.strip_prefix(TOKEN_OPEN)?.trim_end();
+  match rest.find(char::is_whitespace) {
+    Some(ix) => Some((&rest[..ix], rest[ix..].trim())),
+    None if !rest.is_empty() => Some((rest, "")),
+    None => None,
   }
 }
 
@@ -248,9 +298,7 @@ impl ParseReport {
       out.push(format!("unknown region `{name}`"));
     }
     if self.duplicate_close {
-      out.push(format!(
-        "`{TOKEN_CLOSE}` closes a region that was never opened"
-      ));
+      out.push("a close marker closes a region that was never opened".to_string());
     }
     for line in &self.swallowed {
       out.push(line.clone());
@@ -514,7 +562,7 @@ pub fn parse(text: &str) -> (Session, ParseReport) {
     .collect();
 
   // The fence is configuration, not structure: everything above the `begin` marker is the human's,
-  // and a `<!-- slopfile:begin -->` line sitting inside the fence must not be mistaken for one.
+  // and a begin marker line sitting inside the fence must not be mistaken for one.
   let after_fence = fence_end_line(&lines);
   let begin_ix = lines
     .iter()
@@ -1554,8 +1602,8 @@ fn assistant_message(
 
 fn open_line(name: &str, payload: Option<&str>) -> String {
   match payload {
-    Some(p) => format!("{TOKEN_OPEN}{name} {p} -->\n"),
-    None => format!("{TOKEN_OPEN}{name} -->\n"),
+    Some(p) if !p.is_empty() => format!("{TOKEN_OPEN}{name} {p}\n"),
+    _ => format!("{TOKEN_OPEN}{name}\n"),
   }
 }
 

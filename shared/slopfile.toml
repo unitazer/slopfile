@@ -19,11 +19,17 @@ what_to_tell_when_above_reminder_threshold = ", please compact!"
 # Token count above which the reminder is added. Omit this key (`None`) to never add it.
 # compaction_reminder_threshold = 100000
 tool_timeout_ms = 60000
-abort_restart_server = true
-llama_container = "clanker-llama"
 subagent_max_depth = 2
-burst_max_turns = 0  
+burst_max_turns = 0
 dont_kill_my_ssd = false
+# Global cap on in-flight provider API requests. Keep at 1 for a local single-slot llama.cpp
+# server (KV cache stays hot). Raise for cloud providers that can serve concurrent requests.
+max_concurrent_api_requests = 1
+# How many session workers the sweep may run at once (subagents count too).
+max_concurrent_sessions = 4
+# "sequential": after a tool round, the same session gets the next model turn first (local KV
+# cache affinity). "round_robin": rotate fairly across runnable sessions (better for cloud).
+session_scheduling = "sequential"
 # tell_model_context_size = true   # per-session override of the setting above
 
 # Any OpenAI-compatible endpoint. A session selects one with `provider = "<name>"` in its fence.
@@ -37,6 +43,10 @@ dont_kill_my_ssd = false
 # `reasoning_effort`, and the default) or "object" (OpenRouter's `reasoning: {effort}`).
 # A model can advertise one and not the other, so this is per provider.
 #
+# A local llama-server works as a normal OpenAI-compatible provider endpoint (no private hooks):
+# [providers.local]
+# base_url = "http://127.0.0.1:8080/v1"
+#
 [providers.openrouter]
 base_url = "https://openrouter.ai/api/v1"
 reasoning_style = "object"
@@ -45,6 +55,3 @@ headers = { Authorization = "Bearer ${OPENROUTER_API_KEY}", "HTTP-Referer" = "ht
 # [providers.openai]
 # base_url = "https://api.openai.com/v1"
 # headers = { Authorization = "Bearer ${OPENAI_API_KEY}" }
-#
-# `llama = true` opts back in to llama.cpp's private routes (/models/load, /abort, /tokenize);
-# a hosted provider has none of them, so the default is false.
